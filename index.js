@@ -104,8 +104,9 @@ module.exports = (app, deps = {}) => {
   const configFile = deps.configFile || CONFIG_FILE
   const helper = deps.helper || HELPER
   const every = deps.every || setInterval
-  const dataDir = deps.dataDir || (app.getDataDirPath ? app.getDataDirPath() : null)
-  const seenFile = dataDir ? path.join(dataDir, 'seen.json') : null
+  // Signal K gives the plugin its own folder only after creating it, so ask late.
+  const dataDir = () => deps.dataDir || (app.getDataDirPath ? app.getDataDirPath() : null)
+  const seenFile = () => (dataDir() ? path.join(dataDir(), 'seen.json') : null)
   let timer = null
   const lastSent = {}
   let maxDays = 14
@@ -188,19 +189,19 @@ module.exports = (app, deps = {}) => {
 
   // When each disk was last seen connected, kept in the plugin's own folder.
   const noteSeen = (others) => {
-    if (!seen) seen = readJson(seenFile, {}) || {}
+    if (!seen) seen = (seenFile() && readJson(seenFile(), {})) || {}
     const t = new Date(now()).toISOString()
     for (const d of others) {
       if (!d.id) continue
       seen[d.id] = { id: d.id, model: d.model, serial: d.serial, size: d.size, lastSeen: t }
     }
     const keys = others.map((d) => d.id).filter(Boolean).sort().join(',')
-    if (!seenFile || (keys === seenKeys && now() - seenSavedAt < SEEN_SAVE_MS)) return
+    if (!seenFile() || (keys === seenKeys && now() - seenSavedAt < SEEN_SAVE_MS)) return
     const kept = Object.values(seen).sort((a, b) => (b.lastSeen > a.lastSeen ? 1 : -1)).slice(0, SEEN_KEEP)
     seen = Object.fromEntries(kept.map((d) => [d.id, d]))
     try {
-      fs.mkdirSync(dataDir, { recursive: true })
-      fs.writeFileSync(seenFile, JSON.stringify(seen))
+      fs.mkdirSync(dataDir(), { recursive: true })
+      fs.writeFileSync(seenFile(), JSON.stringify(seen))
       seenKeys = keys
       seenSavedAt = now()
     } catch (e) { /* only a convenience */ }

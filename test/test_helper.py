@@ -433,13 +433,16 @@ class Speed(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dev = os.path.join(tmp, 'devices', 'usb4', '4-1')
             iface = os.path.join(dev, '4-1:1.0')
-            block = os.path.join(iface, 'host0', 'block', 'sda')
+            scsi = os.path.join(iface, 'host0', 'target0:0:0', '0:0:0:0')
+            block = os.path.join(scsi, 'block', 'sda')
             os.makedirs(block)
+            os.makedirs(os.path.join(tmp, 'drivers', 'sd'))
             os.makedirs(os.path.join(tmp, 'drivers', 'uas'))
             with open(os.path.join(dev, 'speed'), 'w') as f:
                 f.write('5000\n')
             try:
                 os.symlink(os.path.join(tmp, 'drivers', 'uas'), os.path.join(iface, 'driver'))
+                os.symlink(os.path.join(tmp, 'drivers', 'sd'), os.path.join(scsi, 'driver'))
                 os.makedirs(os.path.join(tmp, 'sys_block'))
                 os.symlink(block, os.path.join(tmp, 'sys_block', 'sda'))
             except (OSError, NotImplementedError):

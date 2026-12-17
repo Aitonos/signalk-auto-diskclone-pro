@@ -1358,7 +1358,9 @@ def usb_link(device_name, sys_block='/sys/block'):
     here = os.path.realpath(os.path.join(sys_block, device_name))
     speed = driver = None
     while here and here != '/' and '/usb' in here:
-        if driver is None and os.path.islink(os.path.join(here, 'driver')) and ':' in os.path.basename(here):
+        # the USB interface (like 4-1:1.0) has the USB storage driver: uas or usb-storage
+        if driver is None and os.path.islink(os.path.join(here, 'driver')) \
+                and re.match(r'^\d+-[\d.]+:\d+\.\d+$', os.path.basename(here)):
             driver = os.path.basename(os.path.realpath(os.path.join(here, 'driver')))
         text = read_text(os.path.join(here, 'speed')).strip()
         if text:

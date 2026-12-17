@@ -86,7 +86,7 @@ dialog#foldersDialog .buttons { flex: none; }
 .crumbs { margin: 6px 0; font-size: 14px; }
 .crumbs a { cursor: pointer; }
 .folders { flex: 1 1 auto; min-height: 120px; overflow-y: auto; border: 1px solid var(--line); border-radius: 6px; }
-.folder { display: grid; grid-template-columns: 1fr max-content max-content max-content; gap: 8px; align-items: center;
+.folder { display: grid; grid-template-columns: 1fr max-content 118px; gap: 8px; align-items: center;
           padding: 5px 8px; border-bottom: 1px solid var(--line); font-size: 14px; }
 .folder button { margin: 0; padding: 4px 10px; font-size: 13px; }
 .folder .name { word-break: break-all; }
@@ -118,3 +118,7 @@ dialog#foldersDialog .buttons { flex: none; }
 #excludesNote a { cursor: pointer; }
 .code { display: inline-block; background: #f5e6b8; color: #222; font: 700 13px/1.4 ui-monospace, monospace;
         border-radius: 3px; padding: 0 6px; transform: rotate(-1deg); }
+.folder a.open { color: var(--text); cursor: pointer; text-decoration: none; }
+.folder a.open:hover { color: var(--accent); text-decoration: underline; }
+.folder:hover { background: #222932; }
+.folder .needed { color: var(--dim); font-size: 12px; text-align: center; }

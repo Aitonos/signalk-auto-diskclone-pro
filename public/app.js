@@ -604,10 +604,13 @@
       const r = await call('/sizes?path=' + encodeURIComponent(folder))
       const out = new Set(chosen())
       $('folderList').innerHTML = r.folders.map((f) => `<div class="folder${out.has(f.path) ? ' out' : ''}">
-          <span class="name">${f.kind === 'file' ? '📄' : '📁'} ${esc(f.path.split('/').pop())}</span>
+          ${f.kind === 'file'
+            ? `<span class="name">📄 ${esc(f.path.split('/').pop())}</span>`
+            : `<a class="name open" data-open="${esc(f.path)}" title="Open">📁 ${esc(f.path.split('/').pop())}</a>`}
           <span class="hint">${esc(size(f.size))}${f.folders ? ` · ${esc(f.folders)} ${f.folders === 1 ? 'folder' : 'folders'} inside` : ''}</span>
-          ${f.kind === 'file' ? '<span></span>' : `<button type="button" class="secondary" data-open="${esc(f.path)}">Open</button>`}
-          ${f.needed ? '<span class="hint">needed</span>' : `<button type="button" data-toggle="${esc(f.path)}">${out.has(f.path) ? 'Copy it' : "Don't copy"}</button>`}
+          ${f.needed
+            ? '<span class="needed" title="The copy needs it to start, so it is always copied">🔒 always copied</span>'
+            : `<button type="button" data-toggle="${esc(f.path)}">${out.has(f.path) ? 'Copy it' : "Don't copy"}</button>`}
         </div>`).join('') + (r.more ? `<p class="hint" style="padding:8px">and ${esc(r.more)} smaller ones.</p>` : '') ||
         '<p class="hint" style="padding:8px">Empty.</p>'
       for (const b of document.querySelectorAll('#folderList [data-open]')) b.onclick = () => openFolder(b.dataset.open)

@@ -14,7 +14,7 @@
   let state = null
   let wasRunning = false
   let preparing = null
-  const dirty = { schedule: false, options: false, telegram: false, security: false }
+  const dirty = { schedule: false, options: false, telegram: false, security: false, vaultExtra: false }
   const PIN_KEY = 'auto-diskclone-pin'
 
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
@@ -122,7 +122,8 @@
     $('setupWhy').textContent = why || ''
     $('setupCommand').textContent = state.setupCommand
     for (const id of ['cloneNow', 'saveSchedule', 'saveOptions', 'saveTelegram', 'testTelegram',
-      'chooseFolders', 'tgCheckToken', 'tgDetect', 'setPin', 'removePin']) {
+      'chooseFolders', 'tgCheckToken', 'tgDetect', 'setPin', 'removePin', 'vaultCreate', 'vaultTest',
+      'vaultOff', 'vaultChange', 'saveVaultExtra', 'unlock']) {
       $(id).disabled = state.setup !== 'ok'
     }
   }
@@ -172,7 +173,9 @@
     if (!st.checkedAt) return ''
     const fsck = { clean: 'file system clean', corrected: 'file system had small faults, now fixed', errors: '<span class="warning">file system has errors</span>', 'not checked': 'file system not checked' }[st.fsck] || ''
     const boot = st.bootOk === true ? 'starts on its own' : st.bootOk === false ? '<span class="warning">might not start: its start-up files point at another disk</span>' : ''
-    return `<p>Check of the last copy: ${[fsck, boot].filter(Boolean).join(' · ')}</p>`
+    const vault = st.vault === 'locked' ? `passwords locked in its vault (${esc(st.vaultFiles)} ${st.vaultFiles === 1 ? 'file' : 'files'})`
+      : st.vault === 'failed' ? '<span class="warning">its passwords could not be locked, so they were left out of it</span>' : ''
+    return `<p>Check of the last copy: ${[fsck, boot, vault].filter(Boolean).join(' · ')}</p>`
   }
 
   function speedLine (id) {
@@ -287,6 +290,26 @@
     if (!dirty.security) $('warnUnplugged').checked = state.warnUnplugged !== false
   }
 
+  function renderVault () {
+    const v = state.vault
+    $('vaultState').innerHTML = v
+      ? `<span class="result-ok">Set ${esc(when(v.createdAt))}.</span> Every new copy locks its passwords with it.` +
+        (v.changedAt && v.changedAt !== v.createdAt ? ` Changed ${esc(when(v.changedAt))}.` : '')
+      : 'Not set: the passwords on the backup disks lie open to whoever takes one.'
+    $('vaultNew').hidden = Boolean(v)
+    $('vaultSet').hidden = !v
+    if (!dirty.vaultExtra) $('vaultExtra').value = ((state.config && state.config.vaultExtra) || []).join('\n')
+    const l = state.locked
+    $('locked').hidden = !l
+    if (!l) return
+    $('lockedForm').hidden = Boolean(l.restoringAt)
+    $('lockedWhy').textContent = l.restoringAt
+      ? 'Putting them back now. Signal K restarts, and this page comes back by itself in a minute or two.'
+      : (l.problem ? `Putting them back failed: ${l.problem}. ` : '') +
+        `This computer runs from a backup copy made ${when(l.sealedAt)}. Its ${l.files} ${l.files === 1 ? 'file' : 'files'} with passwords (Tailscale, SSH keys, plugin tokens and the like) are in its vault. ` +
+        'Type the master password, or the code on the recovery sheet, to put them back.'
+  }
+
   function renderTelegram () {
     const t = state.telegram
     const ac = (t && t.alertCenter) || { notifiers: [], forwardsWarnings: [] }
@@ -375,7 +398,7 @@
       `${ex} ${ex === 1 ? 'exclusion' : 'exclusions'}`].join(' · ')
     const t = state.telegram || {}
     $('sumTelegram').textContent = { own: t.botName ? `own bot @${t.botName}` : 'own bot', 'alert-center': `Alert Center's bot`, off: 'off' }[t.source] || 'off'
-    $('sumSecurity').textContent = [state.pinRequired ? 'PIN set' : 'no PIN', state.warnUnplugged !== false ? 'unplug alarm on' : 'unplug alarm off'].join(' · ')
+    $('sumSecurity').textContent = [state.pinRequired ? 'PIN set' : 'no PIN', state.vault ? 'master password set' : 'no master password', state.warnUnplugged !== false ? 'unplug alarm on' : 'unplug alarm off'].join(' · ')
     const n = (state.ledger || []).length
     $('sumHistory').textContent = `${state.history.length} ${state.history.length === 1 ? 'backup' : 'backups'} · ${n} ${n === 1 ? 'disk' : 'disks'}`
   }
@@ -424,6 +447,7 @@
     renderSettings()
     renderTelegram()
     renderSecurity()
+    renderVault()
     renderDiskHistory()
     renderHistory()
     renderSummaries()
@@ -690,6 +714,86 @@
     await act('/security', { warnUnplugged: $('warnUnplugged').checked })
     dirty.security = false
   })
+
+  // The master password: sent once to the helper, never kept here.
+  async function vault (body) {
+    try {
+      return await callWithPin('/vault', body)
+    } catch (e) {
+      alert(e.login ? 'Log in to Signal K as an administrator first.' : e.message)
+      return null
+    } finally {
+      setTimeout(refresh, 800)
+    }
+  }
+  function newPassword (a, b) {
+    const pw = $(a).value
+    if (pw.length < 10) { alert('The master password needs 10 characters or more. A short sentence is easy to remember and hard to guess.'); return null }
+    if (pw !== $(b).value) { alert('The two passwords are not the same.'); return null }
+    return pw
+  }
+  let recovery = ''
+  function printSheet () {
+    const codes = ((state.config && state.config.disks) || []).map((d) => `${esc(d.code || '')} ${esc(d.name)}`).join(', ') || 'none yet'
+    const w = window.open('', '_blank')
+    if (!w) return alert('The browser blocked the sheet. Write the code down instead.')
+    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Auto Diskclone Pro recovery sheet</title>
+      <style>body{font-family:system-ui,sans-serif;max-width:640px;margin:40px auto;color:#000}
+      .code{font:700 26px ui-monospace,monospace;letter-spacing:2px;border:2px solid #000;padding:16px;text-align:center;margin:24px 0}
+      li{margin:6px 0}</style></head><body>
+      <h1>Auto Diskclone Pro: recovery sheet</h1>
+      <p>Computer <b>${esc(location.hostname)}</b> · made ${esc(new Date().toLocaleDateString())}</p>
+      <div class="code">${esc(recovery)}</div>
+      <p>This code opens the passwords locked on the backup disks of this computer, in place of the master password.</p>
+      <ol><li>Swap in a backup disk and start the computer.</li>
+      <li>From the boat's network, open Signal K, then Webapps, then Auto Diskclone Pro.</li>
+      <li>Type this code where it asks for the master password and press Unlock.</li></ol>
+      <p><b>Keep this sheet at home, never with the backup disks.</b> The sheet and a disk together open everything on it.</p>
+      <p>Backup disks: ${codes}</p></body></html>`)
+    w.document.close()
+    w.focus()
+    w.print()
+  }
+  $('printRecovery').onclick = printSheet
+  $('recoveryDialog').addEventListener('close', () => { recovery = ''; $('recoveryCode').textContent = '' })
+  $('vaultCreate').onclick = async () => {
+    const password = newPassword('vaultPw1', 'vaultPw2')
+    if (!password) return
+    const r = await vault({ do: 'create', password })
+    if (!r || !r.recovery) return
+    $('vaultPw1').value = $('vaultPw2').value = ''
+    recovery = r.recovery
+    $('recoveryCode').textContent = recovery
+    $('recoveryDialog').showModal()
+  }
+  $('vaultTest').onclick = async () => {
+    const r = await vault({ do: 'check', password: $('vaultCurrent').value })
+    if (r) alert(r.ok ? (r.by === 'recovery' ? 'That is the code of the recovery sheet: it works.' : 'That is the master password.') : 'That is neither the master password nor the code on the recovery sheet.')
+  }
+  $('vaultChange').onclick = async () => {
+    const password = newPassword('vaultNew1', 'vaultNew2')
+    if (!password) return
+    if (await vault({ do: 'change', current: $('vaultCurrent').value, password })) {
+      for (const id of ['vaultCurrent', 'vaultNew1', 'vaultNew2']) $(id).value = ''
+      alert('Changed. New copies use the new password; the recovery sheet stays the same.')
+    }
+  }
+  $('vaultOff').onclick = async () => {
+    if (!confirm('Turn the master password off? From the next copy on, passwords lie open on the backup disks again.')) return
+    if (await vault({ do: 'off', password: $('vaultCurrent').value })) $('vaultCurrent').value = ''
+  }
+  $('vaultExtra').addEventListener('input', () => { dirty.vaultExtra = true })
+  $('saveVaultExtra').onclick = async () => {
+    const vaultExtra = $('vaultExtra').value.split('\n').map((l) => l.trim()).filter(Boolean)
+    if (await act('/settings', { vaultExtra })) dirty.vaultExtra = false
+  }
+  $('unlock').onclick = async () => {
+    const r = await vault({ do: 'unlock', password: $('unlockPw').value })
+    if (!r) return
+    $('unlockPw').value = ''
+    $('lockedForm').hidden = true
+    $('lockedWhy').textContent = `Putting ${r.files} ${r.files === 1 ? 'file' : 'files'} back. Signal K restarts, and this page comes back by itself in a minute or two.`
+  }
 
   // Each time the page is opened, only 1. Now is unfolded, also when coming back to it.
   function foldSections () {

@@ -12,7 +12,7 @@ const { execFile } = require('child_process')
 
 const ID = 'signalk-auto-diskclone-pro'
 const HELPER = '/usr/local/sbin/auto-diskclone-helper'
-const HELPER_VERSION = 6
+const HELPER_VERSION = 7
 const CONFIG_FILE = '/etc/auto-diskclone/config.json'
 const STATE_DIR = '/var/lib/auto-diskclone'
 const NOTIFICATION = 'notifications.diskClone'
@@ -27,10 +27,12 @@ const PIN_LOCK_MS = 5 * 60 * 1000
 const SEEN_SAVE_MS = 10 * 60 * 1000
 const SEEN_KEEP = 20
 
-const runFile = (file, args, timeout = 30000) => new Promise((resolve) => {
-  execFile(file, args, { timeout }, (error, stdout, stderr) => {
+// Secrets go in on standard input, never as arguments, which anyone on the computer can read.
+const runFile = (file, args, timeout = 30000, input = null) => new Promise((resolve) => {
+  const child = execFile(file, args, { timeout }, (error, stdout, stderr) => {
     resolve({ code: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout: String(stdout), stderr: String(stderr) })
   })
+  if (child.stdin) child.stdin.end(input == null ? '' : input)
 })
 
 // Same rule as the helper: a disk keeps its serial number when it is prepared again.
@@ -145,6 +147,8 @@ module.exports = (app, deps = {}) => {
   let rested = new Set()
   let pinFails = 0
   let pinLockedUntil = 0
+  let vaultFails = 0
+  let vaultLockedUntil = 0
   let smartBusy = false
   let smartTried = 0
   let seen = null
@@ -415,6 +419,13 @@ module.exports = (app, deps = {}) => {
   })
 
   // Signal K only lets a logged in administrator reach these routes.
+  // On a copy whose passwords are still in its vault: what the page needs to unlock it.
+  const lockedCopy = () => {
+    const info = readJson(path.join(stateDir, 'vault', 'sealed.json'), null)
+    if (!info || (info.unlockedAt && !info.restoringAt)) return null
+    return { sealedAt: info.sealedAt, files: (info.files || []).length, restoringAt: info.restoringAt || null, problem: info.restoreProblem || null }
+  }
+
   plugin.registerWithRouter = (router) => {
     router.get('/state', async (req, res) => {
       const f = files()
@@ -461,7 +472,9 @@ module.exports = (app, deps = {}) => {
         pinRequired: Boolean(pinHash),
         warnUnplugged,
         unplugged: [...unplugged.values()],
-        speed: readJson(path.join(stateDir, 'speed.json'), {})
+        speed: readJson(path.join(stateDir, 'speed.json'), {}),
+        vault: readJson(path.join(stateDir, 'master.json'), null),
+        locked: lockedCopy()
       })
     })
     router.get('/log', (req, res) => {
@@ -493,7 +506,7 @@ module.exports = (app, deps = {}) => {
     action('/settings', (req, res) => {
       const body = req.body || {}
       const allowed = {}
-      for (const k of ['excludes', 'stopDocker', 'checkAutopilot', 'signalkPort', 'schedule', 'restDisks']) {
+      for (const k of ['excludes', 'stopDocker', 'checkAutopilot', 'signalkPort', 'schedule', 'restDisks', 'vaultExtra']) {
         if (k in body) allowed[k] = body[k]
       }
       if ('restDisks' in allowed) rested = new Set() // applied again at the next look
@@ -550,6 +563,29 @@ module.exports = (app, deps = {}) => {
       const { token } = req.body || {}
       if (typeof token !== 'string') return res.status(400).json({ error: 'token is needed' })
       helperAnswer(res, ['telegram-token', token.trim()], 30000)
+    })
+    // The master password. Wrong ones count like wrong PINs: five, then five minutes' wait.
+    action('/vault', async (req, res) => {
+      const { do: what, password, current } = req.body || {}
+      const commands = { create: 'vault-create', change: 'vault-change', check: 'vault-check', off: 'vault-off', unlock: 'vault-unlock' }
+      if (!commands[what] || typeof password !== 'string') return res.status(400).json({ error: 'What to do and a password are needed' })
+      if (now() < vaultLockedUntil) return res.status(429).json({ error: 'Too many wrong passwords. Try again in a few minutes.' })
+      if ((what === 'create' || what === 'change') && pinHash && pinMatches(password, pinHash)) {
+        return res.status(400).json({ error: 'Choose a master password that is not the PIN. The PIN is short and typed often; this one guards every copy.' })
+      }
+      const r = await run('sudo', ['-n', helper, commands[what]], 60000, JSON.stringify({ password, current: typeof current === 'string' ? current : '' }))
+      const message = (r.stderr || r.stdout).trim()
+      if (r.code !== 0) {
+        if (/neither the master password/.test(message) && ++vaultFails >= PIN_TRIES) {
+          vaultFails = 0
+          vaultLockedUntil = now() + PIN_LOCK_MS
+        }
+        return res.status(400).json({ error: message || 'The helper refused' })
+      }
+      vaultFails = 0
+      let answer = { ok: true }
+      try { answer = JSON.parse(r.stdout) } catch (e) { /* nothing printed */ }
+      res.json(answer)
     })
     action('/telegram-detect', (req, res) => helperAnswer(res, ['telegram-detect'], 45000))
     router.get('/sizes', (req, res) => {

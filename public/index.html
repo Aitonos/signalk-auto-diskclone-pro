@@ -30,6 +30,14 @@
     <details id="now" class="card section" open>
       <summary><h2>1. Now</h2><span class="sum" id="sumNow"></span></summary>
       <div id="unplugged" class="alarm" hidden></div>
+      <div id="locked" class="alarm" hidden>
+        <b>🔒 This copy's passwords are locked away.</b>
+        <p id="lockedWhy"></p>
+        <div class="row wrap" id="lockedForm">
+          <input id="unlockPw" type="password" autocomplete="current-password" placeholder="master password or recovery code">
+          <button id="unlock">Unlock</button>
+        </div>
+      </div>
       <dl class="facts">
         <dt>System runs from</dt><dd id="systemDisk">–</dd>
         <dt id="backupsTitle">Backs up to</dt><dd id="backupDisks">–</dd>
@@ -142,10 +150,34 @@
         <button id="removePin" class="secondary">Remove PIN</button>
       </div>
       <details class="info"><summary>What the PIN protects</summary><p>With a PIN, nothing can be started, stopped or changed on this page without it, even by someone logged in to Signal K. Looking stays open. After five wrong tries it waits five minutes. Forgot it? In Signal K, Server → Plugin Config → Auto Diskclone Pro, tick "Forgot the PIN?" and save.</p></details>
+      <h3>Master password</h3>
+      <p id="vaultState"></p>
+      <div id="vaultNew" class="row wrap">
+        <input id="vaultPw1" type="password" autocomplete="new-password" placeholder="master password, 10 or more characters">
+        <input id="vaultPw2" type="password" autocomplete="new-password" placeholder="the same again">
+        <button id="vaultCreate">Lock the copies</button>
+      </div>
+      <div id="vaultSet" hidden>
+        <div class="row wrap">
+          <input id="vaultCurrent" type="password" autocomplete="current-password" placeholder="master password or recovery code">
+          <button id="vaultTest" class="secondary">Test it</button>
+          <button id="vaultOff" class="secondary">Turn off</button>
+        </div>
+        <div class="row wrap">
+          <input id="vaultNew1" type="password" autocomplete="new-password" placeholder="new master password">
+          <input id="vaultNew2" type="password" autocomplete="new-password" placeholder="the same again">
+          <button id="vaultChange">Change it</button>
+        </div>
+      </div>
+      <details class="info"><summary>What the master password does</summary><p>Every backup disk holds a full copy of this computer, passwords included. With a master password, each copy locks them in a vault on the disk: Tailscale, SSH keys, Home Assistant logins, the tokens of Signal K plugins (Telegram, Windy, Victron and the like), GitHub and npm tokens, and the Telegram bot of this page. Whoever takes a disk gets the boat's settings, but not the keys to everything else.</p><p>The copy still starts by itself when you swap it in, and the plugins run, just without their passwords. Tailscale stays off, so open this page from the boat's network (the Wi-Fi stays in the copy for that), type the master password, and everything is back in a minute or two. Signal K users can log in all along: their passwords are only stored scrambled.</p></details>
+      <details class="info"><summary>If you forget it</summary><p>When you set it, you get a recovery sheet with a code. The code opens every copy, also after you change the password. Print it and keep it at home, never with the disks. A disk copied before a change opens with the password of its day, or with the sheet. Without either, the copy still works, but its passwords have to be typed in again by hand.</p></details>
+      <details class="info" data-key="vaultExtra"><summary>Lock more files</summary><p>Files of your own that hold a password, one full path per line, such as a script with a token in it. They leave each copy the same way.</p>
+        <textarea id="vaultExtra" rows="3" spellcheck="false" placeholder="/home/pi/scripts/my-token.txt"></textarea>
+        <button id="saveVaultExtra" class="secondary">Save</button></details>
       <h3>Unplugged disks</h3>
       <label class="row"><input type="checkbox" id="warnUnplugged"> Warn when a backup disk is unplugged</label>
       <details class="info"><summary>Why this matters</summary><p>A USB disk is much easier to take away than the whole computer, and it holds a full copy of it: settings, passwords and keys. When a backup disk is unplugged, a Signal K warning goes out, and a Telegram message if Telegram is on, so you know at once whether it was you. A disk that drops for a moment and comes back does not count.</p></details>
-      <details class="info"><summary>Why the copies are not encrypted</summary><p>A copy has to start on its own when you swap it in, with nobody there to type a password, so it cannot be encrypted. Treat a backup disk like the computer itself: keep it fastened or locked away, and if one goes missing, change the passwords and keys it holds (Wi-Fi, Signal K users, Telegram bot tokens).</p></details>
+      <details class="info"><summary>Why the copies are not encrypted</summary><p>A copy has to start on its own when you swap it in, with nobody there to type a password, so the disk as a whole cannot be encrypted. The master password locks what matters most. Treat a backup disk like the computer itself all the same: keep it fastened or locked away, and if one goes missing, change the Wi-Fi password, and without a master password every password and key it holds.</p></details>
     </details>
 
     <details class="card section">
@@ -191,6 +223,19 @@
       <div class="buttons">
         <button value="cancel" class="secondary">Cancel</button>
         <button value="save">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="recoveryDialog">
+    <form method="dialog">
+      <h2>Your recovery sheet</h2>
+      <p>If the master password is ever lost, this code opens every copy instead. It is shown only now.</p>
+      <p id="recoveryCode" class="recovery"></p>
+      <p class="hint">Print it or write it down, and keep it at home, never with the backup disks.</p>
+      <div class="buttons">
+        <button type="button" id="printRecovery" class="secondary">Print the sheet</button>
+        <button value="ok">I have kept it</button>
       </div>
     </form>
   </dialog>

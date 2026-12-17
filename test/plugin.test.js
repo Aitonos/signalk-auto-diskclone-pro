@@ -81,8 +81,10 @@ const setup = (options) => {
       { name: 'sdb', path: '/dev/sdb', type: 'disk', size: 500e9, model: 'Other', serial: 'CCC', tran: 'usb', mountpoints: ['/media/pi/x'] }
     ]
   }
-  const run = async (file, args) => {
+  const run = async (file, args, timeout, input) => {
     calls.push([file, ...args])
+    if (input) calls.input = input
+    if (file === 'sudo' && args[2] === 'vault-check') return JSON.parse(input).password === 'right one here' ? { code: 0, stdout: '{"ok":true,"by":"password"}', stderr: '' } : { code: 3, stdout: '', stderr: 'That is neither the master password nor the code on the recovery sheet.' }
     if (file === 'findmnt') return { code: 0, stdout: '/dev/nvme0n1p2\n', stderr: '' }
     if (file === 'lsblk' && args[0] === '-n') return { code: 0, stdout: 'nvme0n1\n', stderr: '' }
     if (file === 'lsblk') {
@@ -90,7 +92,7 @@ const setup = (options) => {
       return { code: 0, stdout: JSON.stringify(shown), stderr: '' }
     }
     if (file === 'systemctl') return { code: 0, stdout: 'Sun 2026-12-27 04:30:00 CET\n', stderr: '' }
-    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '6\n', stderr: '' }
+    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '7\n', stderr: '' }
     if (file === 'sudo' && args[2] === 'set' && args[3].includes('"time":"4:30"')) return { code: 3, stdout: '', stderr: 'schedule.time must be HH:MM' }
     return { code: 0, stdout: '', stderr: '' }
   }
@@ -291,5 +293,23 @@ test('a backup disk that is connected is told to rest, once', async () => {
   plugin.ticks.at(-1)()
   await new Promise((resolve) => setTimeout(resolve, 20))
   assert.strictEqual(calls.filter((c) => c[3] === 'rest').length, 1)
+  plugin.stop()
+})
+
+test('the master password goes to the helper on standard input, is not the PIN, and wrong ones lock for a while', async () => {
+  const { plugin, routes, calls } = setup({ pinHash: makePlugin.hashPin('4321') })
+  const pin = { 'x-diskclone-pin': '4321' }
+  const same = await call(routes['POST /vault'], { do: 'create', password: '4321' }, pin)
+  assert.strictEqual(same.code, 400)
+  assert.match(same.data.error, /not the PIN/)
+  await call(routes['POST /vault'], { do: 'create', password: 'a long master password' }, pin)
+  const sent = calls.find((c) => c[0] === 'sudo' && c[3] === 'vault-create')
+  assert.ok(sent, 'the helper was asked')
+  assert.ok(!sent.join(' ').includes('a long master password'), 'never in the arguments')
+  assert.strictEqual(JSON.parse(calls.input).password, 'a long master password')
+  assert.deepStrictEqual((await call(routes['POST /vault'], { do: 'check', password: 'right one here' }, pin)).data, { ok: true, by: 'password' })
+  assert.strictEqual((await call(routes['POST /vault'], { do: 'nonsense', password: 'x' }, pin)).code, 400)
+  for (let i = 0; i < 5; i++) await call(routes['POST /vault'], { do: 'check', password: 'wrong' }, pin)
+  assert.strictEqual((await call(routes['POST /vault'], { do: 'check', password: 'right one here' }, pin)).code, 429)
   plugin.stop()
 })

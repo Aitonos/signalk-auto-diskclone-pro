@@ -122,3 +122,8 @@ dialog#foldersDialog .buttons { flex: none; }
 .folder a.open:hover { color: var(--accent); text-decoration: underline; }
 .folder:hover { background: #222932; }
 .folder .needed { color: var(--dim); font-size: 12px; text-align: center; }
+.row.wrap { flex-wrap: wrap; }
+.row.wrap input { flex: 1 1 200px; }
+.alarm p { margin: 6px 0; }
+.recovery { font: 700 22px ui-monospace, monospace; letter-spacing: 2px; text-align: center; padding: 12px;
+            border: 2px dashed var(--line); border-radius: 8px; user-select: all; }

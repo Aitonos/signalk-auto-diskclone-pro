@@ -7,14 +7,18 @@
 
 import glob
 import hashlib
+import hmac
+import io
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -22,7 +26,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 # Raised whenever the plugin needs a newer helper; the page then asks to run install.sh again.
-HELPER_VERSION = 6
+HELPER_VERSION = 7
 
 CONFIG_DIR = '/etc/auto-diskclone'
 CONFIG_FILE = os.path.join(CONFIG_DIR, 'config.json')
@@ -44,6 +48,7 @@ SERVICE = 'auto-diskclone.service'
 TIMER = 'auto-diskclone.timer'
 TIMER_DROPIN = '/etc/systemd/system/auto-diskclone.timer.d/schedule.conf'
 SIGNALK_UNITS = ['signalk.socket', 'signalk.service']
+HELPER_PATH = '/usr/local/sbin/auto-diskclone-helper'
 
 MAX_DISKS = 3
 HISTORY_KEEP = 50
@@ -58,6 +63,7 @@ DEFAULT_CONFIG = {
     'schedule': {'enabled': True, 'days': ['Sun'], 'time': '04:30'},
     'signalkConfigDir': '',
     'restDisks': True,
+    'vaultExtra': [],
 }
 
 DEFAULT_TELEGRAM = {'source': 'off', 'notifier': '', 'botToken': '', 'botName': '', 'chatId': '',
@@ -200,6 +206,15 @@ def check_settings(data, needed=None):
             if why:
                 raise Refused(why)
         out['excludes'] = [p.rstrip('/') for p in excludes]
+    if 'vaultExtra' in data:
+        extra = data['vaultExtra']
+        if not isinstance(extra, list) or len(extra) > 20:
+            raise Refused('vaultExtra must be a list of at most 20 files')
+        for path in extra:
+            if not isinstance(path, str) or not EXCLUDE_RE.match(path) or '/../' in path + '/' \
+                    or path.rstrip('/') in ('', '/'):
+                raise Refused(f'Not an absolute path to a file: {path!r}')
+        out['vaultExtra'] = [p.rstrip('/') for p in extra]
     for key in ('stopDocker', 'checkAutopilot', 'restDisks'):
         if key in data:
             if not isinstance(data[key], bool):
@@ -338,7 +353,8 @@ def ledger_disks(entries):
             d['names'].append(e['name'])
         event = e.get('event')
         if event == 'copy':
-            d['lastCopy'] = e.get('at')
+            if e.get('at') and (not d['lastCopy'] or e['at'] > d['lastCopy']):
+                d['lastCopy'] = e['at']
             d['copies'] += 1
         elif event == 'added':
             d['active'], d['removedAt'] = True, None
@@ -798,6 +814,15 @@ def after_clone(job, device, layout, disk=None, source=None):
             except OSError as e:
                 job.say(f'could not mark the copy: {e}')
             fstab = read_text(os.path.join(MOUNT_POINT, 'etc/fstab'))
+            extra['vault'] = None
+            if os.path.exists(os.path.join(VAULT_DIR, 'vault.json')):
+                job.status['detail'] = "locking the copy's passwords"
+                job.save()
+                try:
+                    extra.update(vault_seal(MOUNT_POINT, load_config(), job.say))
+                except Exception as e:  # noqa: BLE001 - reported, the copy itself is fine
+                    job.say(f'vault: {e}')
+                    extra.update(vault='failed', vaultProblem=str(e))
         finally:
             run_cmd(['umount', MOUNT_POINT], check=False)
     else:
@@ -834,6 +859,380 @@ def after_clone(job, device, layout, disk=None, source=None):
     return extra
 
 
+
+# ---- the vault: the passwords on a copy, locked with the master password
+#
+# With a master password set, each copy keeps its passwords and keys in a vault instead
+# of lying open on the disk. Locking needs only the public key, so copies run at night
+# with nobody there. Opening needs the private key, which is kept twice: locked with the
+# master password, and locked with the code on the recovery sheet. The copy still starts
+# on its own without those passwords; they come back when someone unlocks it on its page.
+
+VAULT_DIR = os.path.join(CONFIG_DIR, 'vault')            # root only: the keys
+VAULT_PUBLIC_NOTE = os.path.join(STATE_DIR, 'master.json')  # what the page may know
+SEALED_DIR = os.path.join(STATE_DIR, 'vault')            # on a copy: its locked passwords
+RESTORE_DIR = '/run/auto-diskclone'                      # memory only, gone at the next boot
+RESTORE_FILE = os.path.join(RESTORE_DIR, 'restore.tar.gz')
+KDF = {'n': 2 ** 16, 'r': 8, 'p': 1}                     # scrypt, 64 MiB a try
+MIN_PASSWORD = 10
+RECOVERY_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'   # no I, L, O or U to misread
+RECOVERY_LENGTH = 24
+ENC = ['enc', '-aes-256-cbc', '-pbkdf2', '-iter', '10000', '-md', 'sha256', '-pass', 'env:ADC_PASS']
+OAEP = ['-pkeyopt', 'rsa_padding_mode:oaep', '-pkeyopt', 'rsa_oaep_md:sha256']
+HOME_SECRETS = ['.ssh/id_*', '.npmrc', '.netrc', '.git-credentials', '.config/gh/hosts.yml',
+                '.config/rclone/rclone.conf', '.claude/.credentials.json', '.docker/config.json',
+                '.aws/credentials']
+HA_SECRETS = ['secrets.yaml', '.storage/auth', '.storage/auth_provider.homeassistant',
+              '.storage/core.config_entries']
+HA_PLACES = ['home/*/.homeassistant', 'home/*/*', 'home/*/*/*', 'root/.homeassistant',
+             'usr/share/hassio/homeassistant']
+SECRET_FILE_NAME = re.compile(r'token|secret|passw|credential|rclone\.conf', re.I)
+SECRET_KEY_NAME = re.compile(r'token|secret|passw|apikey|api_key|credential|auth', re.I)
+SKIP_DIRS = {'node_modules', 'charts', 'charts-simple', '.git', 'appstore-cache'}
+PLUGIN_SELF = 'signalk-auto-diskclone-pro.json'
+MAX_SECRET_FILE = 5 * 1024 * 1024
+
+
+def write_bytes(path, data, mode=0o600):
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix='.tmp-')
+    with os.fdopen(fd, 'wb') as f:
+        f.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def read_bytes(path):
+    with open(path, 'rb') as f:
+        return f.read()
+
+
+def redact(value):
+    """A plugin's settings with every secret-looking text emptied, and whether anything was."""
+    if isinstance(value, dict):
+        out, changed = {}, False
+        for k, v in value.items():
+            if isinstance(v, str) and v and SECRET_KEY_NAME.search(str(k)):
+                out[k], changed = '', True
+            else:
+                out[k], c = redact(v)
+                changed = changed or c
+        return out, changed
+    if isinstance(value, list):
+        items = [redact(v) for v in value]
+        return [v for v, _ in items], any(c for _, c in items)
+    return value, False
+
+
+def has_secret_values(path):
+    data = read_json(path, None)
+    return data is not None and redact(data)[1]
+
+
+def secret_named_files(top, depth=5):
+    base = top.rstrip('/\\').count(os.sep)
+    for d, dirs, files in os.walk(top):
+        dirs[:] = [x for x in dirs if x not in SKIP_DIRS] if d.count(os.sep) - base < depth else []
+        for name in files:
+            if SECRET_FILE_NAME.search(name) and not name.startswith('security-secret.key'):
+                full = os.path.join(d, name)
+                try:
+                    if os.path.getsize(full) <= MAX_SECRET_FILE:
+                        yield full
+                except OSError:
+                    pass
+
+
+def vault_targets(root, config):
+    """What leaves a copy for its vault: (path inside root, how) pairs. How is remove,
+    hostkey (a new key is made in its place), fresh (a new random secret in its place)
+    or redact (the plugin settings stay, without their secret values). The Wi-Fi stays,
+    so a swapped-in copy is on the boat's network and its page can be reached."""
+    found = {}
+
+    def add(full, how):
+        if os.path.isfile(full) and not os.path.islink(full):
+            found.setdefault(os.path.relpath(full, root).replace(os.sep, '/'), how)
+
+    def each(pattern):
+        return sorted(glob.glob(os.path.join(root, pattern)))
+
+    add(os.path.join(root, 'var/lib/tailscale/tailscaled.state'), 'remove')
+    add(os.path.join(root, TELEGRAM_FILE.lstrip('/')), 'remove')
+    for full in each('etc/ssh/ssh_host_*'):
+        add(full, 'hostkey')
+    for home in each('home/*') + [os.path.join(root, 'root')]:
+        for pattern in HOME_SECRETS:
+            for full in sorted(glob.glob(os.path.join(home, pattern))):
+                if not full.endswith('.pub'):
+                    add(full, 'remove')
+    for place in HA_PLACES:
+        for entries in each(place + '/.storage/core.config_entries'):
+            base = os.path.dirname(os.path.dirname(entries))
+            for name in HA_SECRETS:
+                add(os.path.join(base, name), 'remove')
+    sk = (config or {}).get('signalkConfigDir')
+    if sk:
+        skroot = os.path.join(root, sk.lstrip('/'))
+        for name in ('security-secret.key', 'security-secret.key.bak'):
+            add(os.path.join(skroot, name), 'fresh')
+        for full in sorted(glob.glob(os.path.join(skroot, 'plugin-config-data', '*.json'))):
+            if os.path.basename(full) != PLUGIN_SELF and has_secret_values(full):
+                add(full, 'redact')
+        for full in sorted(secret_named_files(skroot)):
+            add(full, 'remove')
+    for path in (config or {}).get('vaultExtra') or []:
+        add(os.path.join(root, path.lstrip('/')), 'remove')
+    return sorted(found.items())
+
+
+# -- the locks, with openssl (in Raspberry Pi OS already)
+
+def openssl(args, data=b'', passphrase=None, timeout=300):
+    env = dict(os.environ)
+    if passphrase is not None:
+        env['ADC_PASS'] = passphrase   # not in the command line, where anyone could read it
+    r = subprocess.run(['openssl'] + args, input=data, capture_output=True, env=env, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError(f"openssl {args[0]}: {r.stderr.decode('utf-8', 'replace').strip()[-200:]}")
+    return r.stdout
+
+
+def lock_bytes(data, key):
+    return openssl(ENC, data, key)
+
+
+def unlock_bytes(data, key):
+    return openssl(ENC + ['-d'], data, key)
+
+
+def kdf_key(secret, salt, kdf=None):
+    kdf = kdf or KDF
+    return hashlib.scrypt(secret.encode('utf-8'), salt=bytes.fromhex(salt), n=kdf['n'], r=kdf['r'],
+                          p=kdf['p'], maxmem=256 * 1024 * 1024, dklen=32).hex()
+
+
+def mac_of(key, data):
+    return hmac.new(hashlib.sha256(b'mac:' + key.encode('ascii')).digest(), data, hashlib.sha256).hexdigest()
+
+
+def private_tmp():
+    base = '/run' if os.path.isdir('/run') and os.access('/run', os.W_OK) else None
+    return tempfile.mkdtemp(prefix='adc-', dir=base)   # 0700, and in memory on the Pi
+
+
+def with_key_file(pem, args, data):
+    tmp = private_tmp()
+    try:
+        path = os.path.join(tmp, 'key.pem')
+        write_bytes(path, pem, 0o600)
+        return openssl(args + ['-inkey', path] + OAEP, data)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def new_keypair():
+    private = openssl(['genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:3072'])
+    return private, openssl(['pkey', '-pubout'], private)
+
+
+def new_recovery():
+    return ''.join(secrets.choice(RECOVERY_ALPHABET) for _ in range(RECOVERY_LENGTH))
+
+
+def show_recovery(code):
+    return '-'.join(code[i:i + 4] for i in range(0, len(code), 4))
+
+
+def normalize_recovery(text):
+    t = re.sub(r'[\s\-]', '', str(text or '')).upper().replace('O', '0').replace('I', '1').replace('L', '1')
+    return t if len(t) == RECOVERY_LENGTH and all(c in RECOVERY_ALPHABET for c in t) else ''
+
+
+def check_password(password):
+    if not isinstance(password, str) or not MIN_PASSWORD <= len(password) <= 200:
+        raise Refused(f'The master password needs {MIN_PASSWORD} characters or more.')
+
+
+def lock_private(private, secret, kind, vault_dir, kdf=None):
+    salt = secrets.token_hex(16)
+    key = kdf_key(secret, salt, kdf)
+    blob = lock_bytes(private, key)
+    write_bytes(os.path.join(vault_dir, 'private.' + kind), blob, 0o600)
+    return {kind + 'Salt': salt, kind + 'Mac': mac_of(key, blob)}
+
+
+def open_private(secret, vault_dir=VAULT_DIR):
+    """The private key, from the master password or the recovery code, and which one
+    opened it; (None, None) when neither fits."""
+    meta = read_json(os.path.join(vault_dir, 'vault.json'), None)
+    if not meta:
+        return None, None
+    for kind, text in (('password', str(secret or '')), ('recovery', normalize_recovery(secret))):
+        if not text or not meta.get(kind + 'Salt'):
+            continue
+        key = kdf_key(text, meta[kind + 'Salt'], meta.get('kdf'))
+        try:
+            blob = read_bytes(os.path.join(vault_dir, 'private.' + kind))
+        except OSError:
+            continue
+        if hmac.compare_digest(mac_of(key, blob), meta.get(kind + 'Mac', '')):
+            return unlock_bytes(blob, key), kind
+    return None, None
+
+
+def public_note(meta, path=VAULT_PUBLIC_NOTE):
+    if meta:
+        write_json(path, {k: meta.get(k) for k in ('createdAt', 'changedAt', 'fingerprint')} | {'set': True})
+    else:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def vault_create(password, vault_dir=VAULT_DIR):
+    check_password(password)
+    if os.path.exists(os.path.join(vault_dir, 'vault.json')):
+        raise Refused('A master password is set already.')
+    private, public = new_keypair()
+    recovery = new_recovery()
+    os.makedirs(vault_dir, exist_ok=True)
+    os.chmod(vault_dir, 0o700)
+    meta = {'version': 1, 'createdAt': now_iso(), 'changedAt': now_iso(), 'kdf': KDF,
+            'fingerprint': hashlib.sha256(public).hexdigest()[:16]}
+    meta.update(lock_private(private, password, 'password', vault_dir))
+    meta.update(lock_private(private, recovery, 'recovery', vault_dir))
+    write_bytes(os.path.join(vault_dir, 'public.pem'), public, 0o644)
+    write_json(os.path.join(vault_dir, 'vault.json'), meta, 0o600)
+    return meta, show_recovery(recovery)
+
+
+def vault_change(current, password, vault_dir=VAULT_DIR):
+    """A new master password. The recovery sheet stays as it is, so it keeps opening
+    every copy, also those made before the change."""
+    check_password(password)
+    private, _ = open_private(current, vault_dir)
+    if private is None:
+        raise Refused('That is neither the master password nor the code on the recovery sheet.')
+    meta = read_json(os.path.join(vault_dir, 'vault.json'), {})
+    meta.update(lock_private(private, password, 'password', vault_dir))
+    meta['changedAt'] = now_iso()
+    write_json(os.path.join(vault_dir, 'vault.json'), meta, 0o600)
+    return meta
+
+
+def vault_seal(root, config, say, vault_dir=VAULT_DIR):
+    """Locks the passwords of the copy mounted at root into its vault and takes them off
+    the copy. If the vault cannot be made, they are taken off all the same: a copy is
+    never left with its passwords half locked."""
+    meta = read_json(os.path.join(vault_dir, 'vault.json'), None)
+    if not meta:
+        return {}
+    sealed = os.path.join(root, SEALED_DIR.lstrip('/'))
+    shutil.rmtree(sealed, ignore_errors=True)
+    targets = vault_targets(root, config)
+    problem = None
+    try:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+            for rel, _ in targets:
+                tar.add(os.path.join(root, rel), arcname=rel, recursive=False)
+        secret = secrets.token_hex(32)
+        blob = lock_bytes(buf.getvalue(), secret)
+        wrapped = with_key_file(read_bytes(os.path.join(vault_dir, 'public.pem')),
+                                ['pkeyutl', '-encrypt', '-pubin'], secret.encode('ascii'))
+        os.makedirs(sealed, exist_ok=True)
+        os.chmod(sealed, 0o755)
+        write_bytes(os.path.join(sealed, 'data.bin'), blob, 0o600)
+        write_bytes(os.path.join(sealed, 'key.bin'), wrapped, 0o600)
+        info = {'version': 1, 'sealedAt': now_iso(), 'fingerprint': meta.get('fingerprint'),
+                'files': [rel for rel, _ in targets], 'mac': mac_of(secret, blob)}
+        write_json(os.path.join(sealed, 'sealed.json'), info, 0o644)
+        if mac_of(secret, read_bytes(os.path.join(sealed, 'data.bin'))) != info['mac']:
+            raise RuntimeError('the vault does not read back the same')
+    except Exception as e:  # noqa: BLE001 - whatever failed, the passwords still go
+        problem = str(e) or e.__class__.__name__
+        say(f'vault: {problem}; the copy is left without these passwords')
+    neutralize(root, targets, say)
+    if not problem:
+        say(f'vault: {len(targets)} files with passwords locked')
+    out = {'vault': 'failed' if problem else 'locked', 'vaultFiles': len(targets)}
+    if problem:
+        out['vaultProblem'] = problem
+    return out
+
+
+def neutralize(root, targets, say):
+    fresh = None
+    hostkeys = False
+    for rel, how in targets:
+        full = os.path.join(root, rel)
+        try:
+            if how == 'redact':
+                data, _ = redact(read_json(full, None))
+                with open(full, 'w', encoding='utf-8') as f:   # same file: owner and mode stay
+                    json.dump(data, f, indent=2)
+            elif how == 'fresh':
+                old = read_text(full).strip()
+                fresh = fresh or secrets.token_hex(max(32, len(old) // 2))
+                with open(full, 'w', encoding='utf-8') as f:
+                    f.write(fresh)
+            else:
+                os.remove(full)
+                hostkeys = hostkeys or how == 'hostkey'
+        except (OSError, ValueError, TypeError) as e:
+            say(f'vault: could not clear {rel}: {e}')
+            try:
+                os.remove(full)   # never left readable
+            except OSError:
+                pass
+    if hostkeys and shutil.which('ssh-keygen'):
+        r = run_cmd(['ssh-keygen', '-A', '-f', root], check=False)
+        if r.returncode != 0:
+            say(f'vault: new SSH host keys: {r.stderr.strip()[-200:]}')
+
+
+def open_sealed(sealed, private, info):
+    secret = with_key_file(private, ['pkeyutl', '-decrypt'], read_bytes(os.path.join(sealed, 'key.bin'))).decode('ascii')
+    blob = read_bytes(os.path.join(sealed, 'data.bin'))
+    if not hmac.compare_digest(mac_of(secret, blob), info.get('mac', '')):
+        raise Refused('The vault on this disk is damaged.')
+    return unlock_bytes(blob, secret)
+
+
+def restore_tar(path, dest):
+    """Puts the files of the vault back, with their owners, modes and times. Only plain
+    files, only below dest."""
+    restored = []
+    with tarfile.open(path, 'r:gz') as tar:
+        for m in tar.getmembers():
+            parts = m.name.split('/')
+            if not m.isfile() or m.name.startswith('/') or '..' in parts:
+                continue
+            target = os.path.join(dest, *parts)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with tar.extractfile(m) as src:
+                write_bytes(target, src.read(), m.mode & 0o7777)
+            try:
+                os.chown(target, m.uid, m.gid)
+            except (AttributeError, OSError):
+                pass
+            os.utime(target, (m.mtime, m.mtime))
+            restored.append(m.name)
+    return restored
+
+
+def read_secret_input():
+    try:
+        data = json.loads(sys.stdin.read(8192) or '{}')
+    except ValueError:
+        raise Refused('Expected JSON on standard input') from None
+    if not isinstance(data, dict):
+        raise Refused('Expected a JSON object on standard input')
+    return data
+
+
 # ---- the record, SMART and Telegram, with the machine
 
 def read_ledger():
@@ -862,10 +1261,28 @@ def ledger_append(event, disk, **more):
         run_cmd(['chattr', '+a', LEDGER_FILE], check=False)
 
 
+def missing_copies(entries, history):
+    """Good copies in the clone history that the record of disks does not hold yet,
+    because they were made before the record started. Oldest first."""
+    have = {(e.get('id'), e.get('startedAt')) for e in entries if e.get('event') == 'copy'}
+    out = []
+    for h in reversed(history or []):
+        disk = h.get('disk') or {}
+        if h.get('result') == 'ok' and disk.get('id') and h.get('startedAt') \
+                and (disk['id'], h['startedAt']) not in have:
+            out.append(h)
+            have.add((disk['id'], h['startedAt']))
+    return out
+
+
 def ensure_ledger(config):
-    """Backup disks set up before the record existed get an entry too, and backup disks
-    from before codes existed get one."""
+    """Backup disks set up before the record existed get an entry too, with the copies
+    they already had, and backup disks from before codes existed get a code."""
     entries = read_ledger()
+    for h in missing_copies(entries, read_json(HISTORY_FILE, [])):
+        ledger_append('copy', {**disk_entry(config, h['disk']['id']), **h['disk']},
+                      at=h.get('endedAt') or h['startedAt'], startedAt=h['startedAt'],
+                      note='from the clone history, made before this record started')
     known = {e.get('id') for e in entries}
     codes = [e.get('code') for e in entries] + [d.get('code') for d in config.get('disks') or []]
     changed = False
@@ -1561,12 +1978,109 @@ def cmd_run(_args):
     return run_job()
 
 
+def cmd_vault_create(_args):
+    meta, recovery = vault_create(read_secret_input().get('password'))
+    public_note(meta)
+    print(json.dumps({'recovery': recovery}))
+
+
+def cmd_vault_change(_args):
+    data = read_secret_input()
+    public_note(vault_change(data.get('current'), data.get('password')))
+
+
+def cmd_vault_check(_args):
+    _, kind = open_private(read_secret_input().get('password'))
+    print(json.dumps({'ok': bool(kind), 'by': kind}))
+
+
+def cmd_vault_off(_args):
+    private, _ = open_private(read_secret_input().get('password'))
+    if private is None:
+        raise Refused('That is neither the master password nor the code on the recovery sheet.')
+    shutil.rmtree(VAULT_DIR, ignore_errors=True)
+    public_note(None)
+
+
+def cmd_vault_unlock(_args):
+    """On a copy: opens its vault and hands the files to vault-restore, which runs on its
+    own, since it stops and starts Signal K, the caller."""
+    secret = read_secret_input().get('password')
+    info = read_json(os.path.join(SEALED_DIR, 'sealed.json'), None)
+    if not info or info.get('unlockedAt') or not os.path.exists(os.path.join(SEALED_DIR, 'data.bin')):
+        raise Refused('There are no locked passwords on this computer.')
+    if service_active():
+        raise Refused('A clone is running. Try again when it has finished.')
+    private, kind = open_private(secret)
+    if private is None:
+        raise Refused('That is neither the master password nor the code on the recovery sheet.')
+    data = open_sealed(SEALED_DIR, private, info)
+    os.makedirs(RESTORE_DIR, exist_ok=True)
+    os.chmod(RESTORE_DIR, 0o700)
+    write_bytes(RESTORE_FILE, data, 0o600)
+    run_cmd(['systemd-run', '--unit', 'auto-diskclone-restore', '--collect', '--quiet',
+             HELPER_PATH, 'vault-restore'])
+    print(json.dumps({'ok': True, 'files': len(info.get('files') or []), 'by': kind}))
+
+
+def cmd_vault_restore(_args):
+    if not os.path.exists(RESTORE_FILE):
+        raise Refused('Nothing to put back.')
+    sealed_info = os.path.join(SEALED_DIR, 'sealed.json')
+    info = read_json(sealed_info, {})
+    info['restoringAt'] = now_iso()
+    write_json(sealed_info, info)
+    config = load_config()
+    containers = []
+    if shutil.which('docker'):
+        names = run_cmd(['docker', 'ps', '--format', '{{.Names}}'], check=False).stdout.split()
+        containers = [n for n in names if re.match(r'^[A-Za-z0-9_.\-]+$', n)]
+    # Noted like a clone's, so a power cut in between still gets them started at boot.
+    status = read_json(STATUS_FILE, {})
+    status['stopped'] = {'signalk': True, 'containers': containers, 'port': config['signalkPort']}
+    write_json(STATUS_FILE, status)
+    tailscale = run_cmd(['systemctl', 'is-active', 'tailscaled'], check=False).stdout.strip() == 'active'
+    restored, problem = [], None
+    try:
+        run_cmd(['systemctl', 'stop'] + SIGNALK_UNITS, check=False)
+        if containers:
+            run_cmd(['docker', 'stop'] + containers, check=False, timeout=300)
+        if tailscale:
+            run_cmd(['systemctl', 'stop', 'tailscaled'], check=False)
+        restored = restore_tar(RESTORE_FILE, '/')
+    except Exception as e:  # noqa: BLE001 - recorded for the page
+        problem = str(e)
+    finally:
+        try:
+            os.remove(RESTORE_FILE)
+        except OSError:
+            pass
+        run_cmd(['systemctl', 'start', 'tailscaled'], check=False)
+        run_cmd(['systemctl', 'try-restart', 'ssh'], check=False)
+        restart_stopped()
+    info = read_json(sealed_info, info)
+    info.pop('restoringAt', None)
+    if problem:
+        info['restoreProblem'] = problem
+    else:
+        info.update(unlockedAt=now_iso(), restored=len(restored))
+        info.pop('restoreProblem', None)
+        for name in ('data.bin', 'key.bin'):
+            try:
+                os.remove(os.path.join(SEALED_DIR, name))
+            except OSError:
+                pass
+    write_json(sealed_info, info)
+
+
 COMMANDS = {
     'run': cmd_run, 'recover': cmd_recover, 'start': cmd_start, 'prepare': cmd_prepare,
     'forget': cmd_forget, 'rename': cmd_rename, 'set': cmd_set, 'cancel': cmd_cancel, 'version': cmd_version,
     'smart': cmd_smart, 'telegram-set': cmd_telegram_set, 'telegram-test': cmd_telegram_test, 'report': cmd_report,
     'telegram-token': cmd_telegram_token, 'telegram-detect': cmd_telegram_detect, 'sizes': cmd_sizes,
     'speedtest': cmd_speedtest, 'unplugged': cmd_unplugged, 'rest': cmd_rest,
+    'vault-create': cmd_vault_create, 'vault-change': cmd_vault_change, 'vault-check': cmd_vault_check,
+    'vault-off': cmd_vault_off, 'vault-unlock': cmd_vault_unlock, 'vault-restore': cmd_vault_restore,
 }
 
 

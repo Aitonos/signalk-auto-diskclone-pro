@@ -462,3 +462,141 @@ class Rest(unittest.TestCase):
             os.makedirs(os.path.join(tmp, 'sys_block'))
             os.symlink(block, os.path.join(tmp, 'sys_block', 'sda'))
             self.assertEqual(helper.usb_device_dir('sda', os.path.join(tmp, 'sys_block')), os.path.realpath(dev))
+
+
+class LedgerBackfill(unittest.TestCase):
+    def test_copies_from_before_the_record_are_found_once(self):
+        history = [
+            {'startedAt': '2026-12-17T19:00:57+00:00', 'result': 'ok', 'disk': A},
+            {'startedAt': '2026-12-16T19:00:49+00:00', 'result': 'failed', 'disk': A},
+            {'startedAt': '2026-12-15T19:00:00+00:00', 'result': 'ok', 'disk': A},
+        ]
+        entries = [{'event': 'copy', 'id': A['id'], 'startedAt': '2026-12-17T19:00:57+00:00'}]
+        missing = helper.missing_copies(entries, history)
+        self.assertEqual([h['startedAt'] for h in missing], ['2026-12-15T19:00:00+00:00'])
+
+    def test_last_copy_is_the_newest_whatever_the_order(self):
+        entries = [{'event': 'copy', 'id': 'x', 'at': '2026-12-18T10:00:00+00:00'},
+                   {'event': 'copy', 'id': 'x', 'at': '2026-12-16T10:00:00+00:00'}]
+        d = helper.ledger_disks(entries)[0]
+        self.assertEqual((d['copies'], d['lastCopy']), (2, '2026-12-18T10:00:00+00:00'))
+
+
+class Vault(unittest.TestCase):
+    def test_redact_empties_only_secret_values(self):
+        data = {'enabled': True, 'configuration': {'botToken': 'abc', 'chatId': '42', 'port': 1883,
+                                                   'MQTT': {'password': 'p', 'host': 'h'},
+                                                   'list': [{'apiKey': 'k'}], 'emptyToken': ''}}
+        out, changed = helper.redact(data)
+        self.assertTrue(changed)
+        c = out['configuration']
+        self.assertEqual((c['botToken'], c['chatId'], c['MQTT'], c['list'][0]['apiKey'], c['port']),
+                         ('', '42', {'password': '', 'host': 'h'}, '', 1883))
+        self.assertFalse(helper.redact({'enabled': True, 'configuration': {'pinHash': 'x'}})[1])
+
+    def test_recovery_code_reads_back_from_how_people_type_it(self):
+        code = 'ABCD0123EFGH4567JKMN89PQ'
+        typed = 'abcd-o123 efgh-4567-jkmn-89pq'
+        self.assertEqual(helper.normalize_recovery(typed), code)
+        self.assertEqual(helper.normalize_recovery('too short'), '')
+        self.assertEqual(helper.show_recovery(code), 'ABCD-0123-EFGH-4567-JKMN-89PQ')
+
+    def make_root(self, tmp):
+        files = {
+            'var/lib/tailscale/tailscaled.state': 'ts',
+            'var/lib/tailscale/derpmap.cached.json': 'map',
+            'etc/ssh/ssh_host_ed25519_key': 'hk', 'etc/ssh/ssh_host_ed25519_key.pub': 'hkpub',
+            'etc/NetworkManager/system-connections/boat.nmconnection': 'psk=wifi',
+            'home/pi/.ssh/id_ed25519': 'priv', 'home/pi/.ssh/id_ed25519.pub': 'pub',
+            'home/pi/.ssh/authorized_keys': 'auth',
+            'home/pi/.npmrc': 'token', 'home/pi/.config/gh/hosts.yml': 'gh',
+            'home/pi/ha/config/.storage/core.config_entries': 'entries',
+            'home/pi/ha/config/.storage/auth': 'haauth', 'home/pi/ha/config/.storage/onboarding': 'done',
+            'home/pi/ha/config/secrets.yaml': 'pw: x', 'home/pi/ha/config/configuration.yaml': 'cfg',
+            'home/pi/.signalk/security-secret.key': 'ab' * 256, 'home/pi/.signalk/security-secret.key.bak': 'ab' * 256,
+            'home/pi/.signalk/security.json': '{"users": []}',
+            'home/pi/.signalk/plugin-config-data/alerts.json': '{"enabled": true, "configuration": {"botToken": "t"}}',
+            'home/pi/.signalk/plugin-config-data/plain.json': '{"enabled": true, "configuration": {"port": 1}}',
+            'home/pi/.signalk/plugin-config-data/signalk-auto-diskclone-pro.json': '{"configuration": {"secretThing": "keep"}}',
+            'home/pi/.signalk/plugin-config-data/signalk-backup/kopia-config.kopia-password': 'kp',
+            'home/pi/.signalk/node_modules/x/token.js': 'code',
+            'home/pi/notes.txt': 'mine',
+        }
+        for rel, text in files.items():
+            full = os.path.join(tmp, *rel.split('/'))
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, 'w', encoding='utf-8') as f:
+                f.write(text)
+        return files
+
+    def test_targets_cover_the_secrets_and_leave_the_rest(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            self.make_root(tmp)
+            config = {'signalkConfigDir': '/home/pi/.signalk', 'vaultExtra': ['/home/pi/notes.txt']}
+            t = dict(helper.vault_targets(tmp, config))
+            self.assertEqual(t['var/lib/tailscale/tailscaled.state'], 'remove')
+            self.assertEqual(t['etc/ssh/ssh_host_ed25519_key'], 'hostkey')
+            self.assertEqual(t['home/pi/.signalk/security-secret.key.bak'], 'fresh')
+            self.assertEqual(t['home/pi/.signalk/plugin-config-data/alerts.json'], 'redact')
+            for rel in ('home/pi/.ssh/id_ed25519', 'home/pi/.npmrc', 'home/pi/.config/gh/hosts.yml',
+                        'home/pi/ha/config/.storage/auth', 'home/pi/ha/config/secrets.yaml',
+                        'home/pi/.signalk/plugin-config-data/signalk-backup/kopia-config.kopia-password',
+                        'home/pi/notes.txt'):
+                self.assertEqual(t.get(rel), 'remove', rel)
+            for rel in ('etc/NetworkManager/system-connections/boat.nmconnection', 'home/pi/.ssh/id_ed25519.pub',
+                        'home/pi/.ssh/authorized_keys', 'home/pi/ha/config/.storage/onboarding',
+                        'home/pi/.signalk/security.json', 'home/pi/.signalk/plugin-config-data/plain.json',
+                        'home/pi/.signalk/plugin-config-data/signalk-auto-diskclone-pro.json',
+                        'home/pi/.signalk/node_modules/x/token.js', 'var/lib/tailscale/derpmap.cached.json'):
+                self.assertNotIn(rel, t)
+
+    @unittest.skipUnless(__import__('shutil').which('openssl'), 'needs openssl')
+    def test_seal_then_open_with_password_and_with_recovery_sheet(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, 'copy')
+            keys = os.path.join(tmp, 'keys')
+            files = self.make_root(root)
+            meta, recovery = helper.vault_create('a long master password', keys)
+            self.assertEqual(len(recovery), 29)
+            with self.assertRaises(helper.Refused):
+                helper.vault_create('another long one', keys)
+            with self.assertRaises(helper.Refused):
+                helper.check_password('short')
+            config = {'signalkConfigDir': '/home/pi/.signalk'}
+            said = []
+            out = helper.vault_seal(root, config, said.append, keys)
+            self.assertEqual(out['vault'], 'locked', said)
+            gone = os.path.join(root, 'var', 'lib', 'tailscale', 'tailscaled.state')
+            self.assertFalse(os.path.exists(gone))
+            self.assertFalse(os.path.exists(os.path.join(root, 'home', 'pi', '.ssh', 'id_ed25519')))
+            secret = helper.read_text(os.path.join(root, 'home', 'pi', '.signalk', 'security-secret.key'))
+            self.assertEqual(len(secret), 512)
+            self.assertNotEqual(secret, files['home/pi/.signalk/security-secret.key'])
+            alerts = os.path.join(root, 'home', 'pi', '.signalk', 'plugin-config-data', 'alerts.json')
+            self.assertEqual(helper.read_json(alerts, {})['configuration']['botToken'], '')
+            self.assertTrue(helper.read_json(alerts, {})['enabled'])
+            sealed = os.path.join(root, *helper.SEALED_DIR.lstrip('/').split('/'))
+            raw = helper.read_bytes(os.path.join(sealed, 'data.bin'))
+            self.assertNotIn(b'haauth', raw)
+
+            self.assertEqual(helper.open_private('wrong password!', keys), (None, None))
+            for secret_text, kind in (('a long master password', 'password'), (recovery.lower(), 'recovery')):
+                private, by = helper.open_private(secret_text, keys)
+                self.assertEqual(by, kind)
+            info = helper.read_json(os.path.join(sealed, 'sealed.json'), {})
+            data = helper.open_sealed(sealed, private, info)
+            tar = os.path.join(tmp, 'restore.tar.gz')
+            helper.write_bytes(tar, data)
+            back = os.path.join(tmp, 'back')
+            restored = helper.restore_tar(tar, back)
+            self.assertEqual(sorted(restored), sorted(info['files']))
+            for rel in restored:
+                with open(os.path.join(back, *rel.split('/')), encoding='utf-8') as f:
+                    self.assertEqual(f.read(), files[rel], rel)
+
+            helper.vault_change(recovery, 'a brand new password', keys)
+            self.assertEqual(helper.open_private('a brand new password', keys)[1], 'password')
+            self.assertEqual(helper.open_private('a long master password', keys), (None, None))
+            self.assertEqual(helper.open_private(recovery, keys)[1], 'recovery')

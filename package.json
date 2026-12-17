@@ -1,5 +1,5 @@
 {
-  "name": "signalk-disk-clone",
+  "name": "signalk-auto-diskclone-pro",
   "version": "0.2.0",
   "description": "Your boat computer, cloned and ready to swap in. Automatic bootable backups to USB disks that take turns, checked after every copy, with disk health, Telegram reports and an alarm if a backup disk goes missing.",
   "main": "index.js",
@@ -19,7 +19,7 @@
   "license": "AGPL-3.0-or-later",
   "signalk-plugin-enabled-by-default": true,
   "signalk": {
-    "displayName": "AutoDisk Clone Pro",
+    "displayName": "Auto Diskclone Pro",
     "appIcon": "./icon.png"
   },
   "files": [
@@ -36,11 +36,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Aitonos/signalk-disk-clone.git"
+    "url": "git+https://github.com/Aitonos/signalk-auto-diskclone-pro.git"
   },
-  "homepage": "https://github.com/Aitonos/signalk-disk-clone#readme",
+  "homepage": "https://github.com/Aitonos/signalk-auto-diskclone-pro#readme",
   "bugs": {
-    "url": "https://github.com/Aitonos/signalk-disk-clone/issues"
+    "url": "https://github.com/Aitonos/signalk-auto-diskclone-pro/issues"
   },
   "scripts": {
     "test": "node --test test/plugin.test.js && python3 -m unittest discover -s test -p \"test_*.py\""

@@ -1,6 +1,6 @@
-// AutoDisk Clone Pro page. Plain script, no build step.
+// Auto Diskclone Pro page. Plain script, no build step.
 (() => {
-  const API = '/plugins/signalk-disk-clone'
+  const API = '/plugins/signalk-auto-diskclone-pro'
   const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
   const STEPS = [
     ['checking', 'Checking the disk and the autopilot'],
@@ -15,7 +15,7 @@
   let wasRunning = false
   let preparing = null
   const dirty = { schedule: false, options: false, telegram: false, security: false }
-  const PIN_KEY = 'signalk-disk-clone-pin'
+  const PIN_KEY = 'auto-diskclone-pin'
 
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
   const size = (b) => {
@@ -47,11 +47,23 @@
   const serialOf = (d) => (d && (d.serial || (d.id && d.id.startsWith('serial:') ? d.id.slice(7) : ''))) || ''
   const hardware = (d, shown) => [d.model === shown ? '' : d.model, serialOf(d) ? 'serial ' + serialOf(d) : '',
     d.size ? size(d.size) : ''].filter(Boolean).join(' · ')
+  // A backup disk's code is what is written on it: shown as a little tag.
+  const tag = (code) => `<span class="code">🏷 ${esc(code)}</span>`
   const label = (d, name) => {
     if (!d) return '–'
     const shown = name || d.name || d.model || 'disk'
-    return `<b>${esc(shown)}</b> <span class="hint">${esc(hardware(d, shown))}</span>`
+    const named = d.code && shown === d.code ? tag(d.code) : `<b>${esc(shown)}</b>${d.code ? ' ' + tag(d.code) : ''}`
+    return `${named} <span class="hint">${esc(hardware(d, shown))}</span>`
   }
+  // The code a new backup disk will get: the same rule as the helper.
+  function nextCode () {
+    const codes = [...(state.ledger || []), ...((state.config && state.config.disks) || [])].map((d) => d.code)
+    const numbers = codes.map((c) => /^(\d{2,})-\d{4}$/.exec(c || '')).filter(Boolean).map((m) => Number(m[1]))
+    return `${String(Math.max(0, ...numbers) + 1).padStart(2, '0')}-${new Date().getFullYear()}`
+  }
+  const labelReminder = (d) => d.code
+    ? `<span class="hint">Make sure it carries a label reading ${tag(d.code)}, so you can tell it apart the day you need it.</span>`
+    : ''
   const backupName = (id) => ((state.config && state.config.disks) || []).find((d) => d.id === id)
 
   // The disk the next copy goes to: the same rule as the helper.
@@ -65,7 +77,7 @@
   async function call (path, body) {
     const headers = body === undefined ? {} : { 'Content-Type': 'application/json' }
     const pin = sessionStorage.getItem(PIN_KEY)
-    if (body !== undefined && pin) headers['X-Disk-Clone-Pin'] = pin
+    if (body !== undefined && pin) headers['X-Diskclone-Pin'] = pin
     const res = await fetch(API + path, {
       method: body === undefined ? 'GET' : 'POST',
       credentials: 'same-origin',
@@ -209,6 +221,7 @@
         <span class="hint">${where}</span><br>
         Last good clone: ${st.lastOk ? esc(when(st.lastOk)) + ' (' + esc(ago(st.lastOk)) + ')' : 'none yet'}${st.lastResult && st.lastResult !== 'ok' ? ' · last try: <span class="result-' + esc(st.lastResult) + '">' + esc(st.lastResult) + '</span>' : ''}
         ${tooSmall ? `<br><span class="warning">${esc(d.name)} is too small for what this computer uses.</span>` : ''}
+        ${!connected.has(d.id) ? '<br>' + labelReminder(d) : ''}
         ${info('disk:' + d.id, 'Health, space and checks',
           smartDetails(sm) +
           (st.cloneSize ? `<p>After its last clone: ${esc(size(st.cloneSize - st.cloneFree))} used, ${esc(size(st.cloneFree))} free</p>${bar(st.cloneSize - st.cloneFree, st.cloneSize)}` : '<p>Space is measured after its first clone.</p>') +
@@ -225,7 +238,9 @@
     const gone = state.unplugged || []
     $('unplugged').hidden = !gone.length
     $('unplugged').innerHTML = gone.length
-      ? `⚠ ${gone.map((d) => `<b>${esc(d.name)}</b> was unplugged ${esc(when(d.at))}`).join('; ')}. If it wasn't you, find out who. <button data-action="unplug-ok" class="secondary">It was me</button>`
+      ? `⚠ ${gone.map((d) => `${label(backupName(d.id) || d)} was unplugged ${esc(when(d.at))}`).join('; ')}. If it wasn't you, find out who.` +
+        gone.map((d) => backupName(d.id)).filter(Boolean).map((d) => '<br>' + labelReminder(d)).join('') +
+        ' <br><button data-action="unplug-ok" class="secondary">It was me</button>'
       : ''
 
     const last = state.history[0]
@@ -341,6 +356,7 @@
     if (!dirty.options) {
       $('checkAutopilot').checked = !!config.checkAutopilot
       $('stopDocker').checked = !!config.stopDocker
+      $('restDisks').checked = config.restDisks !== false
       $('excludes').value = (config.excludes || []).join('\n')
     }
   }
@@ -430,7 +446,7 @@
       } catch (e) {
         if (!(e.pin && e.status === 403) || tries >= 2) throw e
         sessionStorage.removeItem(PIN_KEY)
-        const pin = prompt(tries ? 'Wrong PIN. Try again:' : 'PIN for AutoDisk Clone Pro:')
+        const pin = prompt(tries ? 'Wrong PIN. Try again:' : 'PIN for Auto Diskclone Pro:')
         if (!pin) throw e
         sessionStorage.setItem(PIN_KEY, pin.trim())
       }
@@ -447,7 +463,7 @@
       } catch (e) {
         if (e.pin && e.status === 403) {
           sessionStorage.removeItem(PIN_KEY)
-          const pin = prompt(tries ? 'Wrong PIN. Try again:' : 'PIN for AutoDisk Clone Pro:')
+          const pin = prompt(tries ? 'Wrong PIN. Try again:' : 'PIN for Auto Diskclone Pro:')
           if (pin) { sessionStorage.setItem(PIN_KEY, pin.trim()); continue }
         } else {
           alert(e.login ? 'Log in to Signal K as an administrator first.' : e.message)
@@ -467,7 +483,7 @@
   function rename (id) {
     const d = state.config.disks.find((x) => x.id === id)
     if (!d) return
-    const name = prompt('A name for this disk, for example the one on a label stuck on it:', d.name)
+    const name = prompt(`A name for this disk. Its code, ${d.code || 'its tag'}, stays the same: that is what to write on the disk.`, d.name)
     if (name === null || !name.trim() || name.trim() === d.name) return
     act('/rename', { id, name: name.trim() })
   }
@@ -477,6 +493,7 @@
     if (!d) return
     preparing = d
     $('prepareWhat').textContent = `${d.model || d.name}, ${size(d.size)}, at ${d.path}.`
+    $('prepareCode').textContent = '🏷 ' + nextCode()
     $('prepareName').textContent = d.name
     $('prepareConfirm').value = ''
     $('prepareGo').disabled = true
@@ -511,7 +528,7 @@
 
   for (const id of ['schedEnabled', 'schedTime']) $(id).addEventListener('input', () => { dirty.schedule = true })
   $('schedDays').addEventListener('change', () => { dirty.schedule = true })
-  for (const id of ['checkAutopilot', 'stopDocker', 'excludes']) $(id).addEventListener('input', () => { dirty.options = true })
+  for (const id of ['checkAutopilot', 'stopDocker', 'restDisks', 'excludes']) $(id).addEventListener('input', () => { dirty.options = true })
 
   $('saveSchedule').onclick = async () => {
     const days = [...document.querySelectorAll('#schedDays input:checked')].map((i) => i.value)
@@ -624,7 +641,7 @@
   $('saveOptions').onclick = async () => {
     const excludes = $('excludes').value.split('\n').map((s) => s.trim()).filter(Boolean)
     dirty.options = false
-    await act('/settings', { excludes, checkAutopilot: $('checkAutopilot').checked, stopDocker: $('stopDocker').checked })
+    await act('/settings', { excludes, checkAutopilot: $('checkAutopilot').checked, stopDocker: $('stopDocker').checked, restDisks: $('restDisks').checked })
   }
 
   // One click handler for the buttons drawn inside the cards.

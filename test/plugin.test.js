@@ -90,7 +90,7 @@ const setup = (options) => {
       return { code: 0, stdout: JSON.stringify(shown), stderr: '' }
     }
     if (file === 'systemctl') return { code: 0, stdout: 'Sun 2026-12-27 04:30:00 CET\n', stderr: '' }
-    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '5\n', stderr: '' }
+    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '6\n', stderr: '' }
     if (file === 'sudo' && args[2] === 'set' && args[3].includes('"time":"4:30"')) return { code: 3, stdout: '', stderr: 'schedule.time must be HH:MM' }
     return { code: 0, stdout: '', stderr: '' }
   }
@@ -198,9 +198,9 @@ test('with a PIN, actions need it, looking does not, and wrong tries lock it for
   const none = await call(routes['POST /clone'], {})
   assert.strictEqual(none.code, 403)
   assert.strictEqual(calls.length, before, 'nothing reached the helper')
-  assert.strictEqual((await call(routes['POST /clone'], {}, { 'x-disk-clone-pin': '4321' })).code, 200)
-  for (let i = 0; i < 5; i++) await call(routes['POST /clone'], {}, { 'x-disk-clone-pin': '0000' })
-  const locked = await call(routes['POST /clone'], {}, { 'x-disk-clone-pin': '4321' })
+  assert.strictEqual((await call(routes['POST /clone'], {}, { 'x-diskclone-pin': '4321' })).code, 200)
+  for (let i = 0; i < 5; i++) await call(routes['POST /clone'], {}, { 'x-diskclone-pin': '0000' })
+  const locked = await call(routes['POST /clone'], {}, { 'x-diskclone-pin': '4321' })
   assert.strictEqual(locked.code, 429)
   plugin.stop()
 })
@@ -258,7 +258,7 @@ test('the PIN is kept as a hash, set and removed from the page', async () => {
   assert.strictEqual((await call(routes['POST /security'], { pin: '12' })).code, 400)
   assert.strictEqual((await call(routes['POST /security'], { pin: '1357' })).code, 200)
   assert.strictEqual((await call(routes['POST /clone'], {})).code, 403)
-  assert.strictEqual((await call(routes['POST /security'], { pin: '' }, { 'x-disk-clone-pin': '1357' })).code, 200)
+  assert.strictEqual((await call(routes['POST /security'], { pin: '' }, { 'x-diskclone-pin': '1357' })).code, 200)
   assert.strictEqual((await call(routes['POST /clone'], {})).code, 200)
   plugin.stop()
 })
@@ -282,5 +282,14 @@ test('a backup disk missing two looks in a row raises the unplugged warning', as
   plugin.hideAAA = false
   tick(); await settle()
   assert.strictEqual(unplugWarnings().at(-1).updates[0].values[0].value.state, 'normal')
+  plugin.stop()
+})
+
+test('a backup disk that is connected is told to rest, once', async () => {
+  const { plugin, calls } = setup({ maxDays: 14 })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  plugin.ticks.at(-1)()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.strictEqual(calls.filter((c) => c[3] === 'rest').length, 1)
   plugin.stop()
 })

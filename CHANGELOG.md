@@ -14,7 +14,11 @@
 - The next clone shows which disk it will go to.
 - Folders not to copy can be chosen from a list sorted by size; folders the copy needs to start are refused.
 - Guided Telegram setup: BotFather, token checked with Telegram, chat found by pressing Start.
-- Now called AutoDisk Clone Pro.
+- Now called Auto Diskclone Pro, everywhere: package signalk-auto-diskclone-pro, helper auto-diskclone-helper, /etc/auto-diskclone, /var/lib/auto-diskclone, auto-diskclone.* units.
+- Every backup disk gets a short code, like 01-2026, to write on it; the page shows it as a tag and reminds you to label a disk that is away.
+- Backup disks rest between copies: Linux stops them after a minute without use and starts them again when needed.
+- Disk health also through USB enclosures for NVMe disks (JMicron, ASMedia, Realtek bridges).
+- The folder chooser fits the window, with one scroll bar.
 - The page in six numbered sections that fold away, only 1. Now open, each with a one-line summary; long explanations behind a title with an info button.
 - 1. Now shows the system disk with its health and space, the backup disks with theirs, and the last and next clone.
 - A warning, and a Telegram message, when a backup disk is unplugged; a disk that drops for a moment does not count.

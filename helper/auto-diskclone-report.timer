@@ -1,5 +1,5 @@
 [Unit]
-Description=Monthly backup report, on the 1st at 09:00 (signalk-disk-clone)
+Description=Monthly backup report, on the 1st at 09:00 (signalk-auto-diskclone-pro)
 
 [Timer]
 OnCalendar=*-*-01 09:00:00

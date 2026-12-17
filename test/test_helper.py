@@ -4,7 +4,7 @@ import os
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PATH = os.path.join(HERE, '..', 'helper', 'signalk-disk-clone-helper')
+PATH = os.path.join(HERE, '..', 'helper', 'auto-diskclone-helper')
 loader = importlib.machinery.SourceFileLoader('helper', PATH)
 spec = importlib.util.spec_from_loader('helper', loader)
 helper = importlib.util.module_from_spec(spec)
@@ -46,9 +46,9 @@ class ChooseDisk(unittest.TestCase):
 
 class Names(unittest.TestCase):
     def test_new_disks_get_the_first_free_number(self):
-        self.assertEqual(helper.next_name([]), 'Disk 1')
-        self.assertEqual(helper.next_name([{'name': 'Blue Samsung'}, {'name': 'Disk 1'}]), 'Disk 2')
-        self.assertEqual(helper.next_name([{'name': 'Disk 2'}]), 'Disk 1')
+        self.assertEqual(helper.next_code([], '2026'), '01-2026')
+        self.assertEqual(helper.next_code(['01-2026', None, 'Blue', '02-2026'], '2027'), '03-2027')
+        self.assertEqual(helper.next_code(['09-2026'], '2026'), '10-2026')
 
     def test_names(self):
         self.assertEqual(helper.check_name('  Blue Samsung (home)  '), 'Blue Samsung (home)')
@@ -448,3 +448,17 @@ class Speed(unittest.TestCase):
             except (OSError, NotImplementedError):
                 self.skipTest('no symlinks here')
             self.assertEqual(helper.usb_link('sda', os.path.join(tmp, 'sys_block')), (5000, 'uas'))
+
+
+class Rest(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'sysfs paths have colons, which Windows does not allow')
+    def test_usb_device_dir(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = os.path.join(tmp, 'devices', 'usb4', '4-1')
+            block = os.path.join(dev, '4-1:1.0', 'host0', 'block', 'sda')
+            os.makedirs(block)
+            open(os.path.join(dev, 'speed'), 'w').write('5000')
+            os.makedirs(os.path.join(tmp, 'sys_block'))
+            os.symlink(block, os.path.join(tmp, 'sys_block', 'sda'))
+            self.assertEqual(helper.usb_device_dir('sda', os.path.join(tmp, 'sys_block')), os.path.realpath(dev))

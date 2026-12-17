@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-# signalk-disk-clone helper. Runs as root: through systemd for the clone itself,
+# signalk-auto-diskclone-pro helper. Runs as root: through systemd for the clone itself,
 # and through one sudo rule for the few commands the Signal K plugin may ask for.
 # Every argument is checked here, because the caller is not trusted.
 #
 # Copyright 2026 Aitonos. AGPL-3.0-or-later.
 
+import glob
 import hashlib
 import json
 import os
@@ -21,11 +22,11 @@ import urllib.request
 from datetime import datetime, timezone
 
 # Raised whenever the plugin needs a newer helper; the page then asks to run install.sh again.
-HELPER_VERSION = 5
+HELPER_VERSION = 6
 
-CONFIG_DIR = '/etc/signalk-disk-clone'
+CONFIG_DIR = '/etc/auto-diskclone'
 CONFIG_FILE = os.path.join(CONFIG_DIR, 'config.json')
-STATE_DIR = '/var/lib/signalk-disk-clone'
+STATE_DIR = '/var/lib/auto-diskclone'
 STATUS_FILE = os.path.join(STATE_DIR, 'status.json')
 HISTORY_FILE = os.path.join(STATE_DIR, 'history.json')
 DISKS_FILE = os.path.join(STATE_DIR, 'disks.json')
@@ -38,10 +39,10 @@ ORIGIN_FILE = os.path.join(STATE_DIR, 'origin.json')
 SPEED_FILE = os.path.join(STATE_DIR, 'speed.json')   # only on a copy: where and when it was made
 TELEGRAM_FILE = os.path.join(CONFIG_DIR, 'telegram.json')      # root only: holds the bot token
 TELEGRAM_PUBLIC = os.path.join(STATE_DIR, 'telegram.json')     # the same, without the token
-MOUNT_POINT = '/mnt/signalk-disk-clone'
-SERVICE = 'signalk-disk-clone.service'
-TIMER = 'signalk-disk-clone.timer'
-TIMER_DROPIN = '/etc/systemd/system/signalk-disk-clone.timer.d/schedule.conf'
+MOUNT_POINT = '/mnt/auto-diskclone'
+SERVICE = 'auto-diskclone.service'
+TIMER = 'auto-diskclone.timer'
+TIMER_DROPIN = '/etc/systemd/system/auto-diskclone.timer.d/schedule.conf'
 SIGNALK_UNITS = ['signalk.socket', 'signalk.service']
 
 MAX_DISKS = 3
@@ -56,6 +57,7 @@ DEFAULT_CONFIG = {
     'signalkPort': 3000,
     'schedule': {'enabled': True, 'days': ['Sun'], 'time': '04:30'},
     'signalkConfigDir': '',
+    'restDisks': True,
 }
 
 DEFAULT_TELEGRAM = {'source': 'off', 'notifier': '', 'botToken': '', 'botName': '', 'chatId': '',
@@ -142,13 +144,14 @@ def check_name(value):
     return value.strip()
 
 
-def next_name(disks):
-    """The first free 'Disk N' for a new backup disk."""
-    taken = {d.get('name') for d in disks}
-    n = 1
-    while f'Disk {n}' in taken:
-        n += 1
-    return f'Disk {n}'
+CODE_RE = re.compile(r'^(\d{2,})-(\d{4})$')
+
+
+def next_code(codes, year):
+    """A short code to write on a new backup disk: its number and the year, as 01-2026.
+    Numbers are never used twice, so every disk ever used keeps its own."""
+    numbers = [int(m.group(1)) for m in (CODE_RE.match(c or '') for c in codes) if m]
+    return f'{max(numbers, default=0) + 1:02d}-{year}'
 
 
 # Folders a copy cannot start or work without. SYSTEM folders are copied whole;
@@ -197,7 +200,7 @@ def check_settings(data, needed=None):
             if why:
                 raise Refused(why)
         out['excludes'] = [p.rstrip('/') for p in excludes]
-    for key in ('stopDocker', 'checkAutopilot'):
+    for key in ('stopDocker', 'checkAutopilot', 'restDisks'):
         if key in data:
             if not isinstance(data[key], bool):
                 raise Refused(f'{key} must be true or false')
@@ -328,7 +331,7 @@ def ledger_disks(entries):
             continue
         d = out.setdefault(key, {'id': key, 'names': [], 'firstSeen': e.get('at'), 'lastCopy': None,
                                  'copies': 0, 'active': True, 'removedAt': None})
-        for field in ('serial', 'model', 'size'):
+        for field in ('serial', 'model', 'size', 'code'):
             if e.get(field):
                 d[field] = e[field]
         if e.get('name') and e['name'] not in d['names']:
@@ -847,7 +850,7 @@ def ledger_append(event, disk, **more):
     """Adds a line to the record of disks. The file is append only (chattr +a): lines
     are never changed or removed, also not by this helper."""
     entry = {'at': now_iso(), 'event': event}
-    for key in ('id', 'name', 'serial', 'model', 'size'):
+    for key in ('id', 'name', 'code', 'serial', 'model', 'size'):
         if disk.get(key):
             entry[key] = disk[key]
     entry.update(more)
@@ -860,11 +863,24 @@ def ledger_append(event, disk, **more):
 
 
 def ensure_ledger(config):
-    """Backup disks set up before the record existed get an entry too."""
-    known = {e.get('id') for e in read_ledger()}
+    """Backup disks set up before the record existed get an entry too, and backup disks
+    from before codes existed get one."""
+    entries = read_ledger()
+    known = {e.get('id') for e in entries}
+    codes = [e.get('code') for e in entries] + [d.get('code') for d in config.get('disks') or []]
+    changed = False
     for d in config.get('disks') or []:
+        coded = not d.get('code')
+        if coded:
+            d['code'] = next_code(codes, (d.get('addedAt') or now_iso())[:4])
+            codes.append(d['code'])
+            changed = True
         if d['id'] not in known:
             ledger_append('added', d, note='already a backup disk when this record started')
+        elif coded:
+            ledger_append('coded', d)
+    if changed:
+        write_json(CONFIG_FILE, config)
 
 
 def disk_entry(config, disk_id_value):
@@ -883,7 +899,11 @@ def smartctl(path):
     data = read([])
     summary = smart_summary(data)
     if not summary['available'] and path.startswith('/dev/sd'):
-        summary = smart_summary(read(['-d', 'sat']))  # many USB bridges pass SAT commands
+        # USB enclosures: SATA ones pass SAT commands, NVMe ones need their bridge's own way
+        for kind in ('sat', 'sntjmicron', 'sntasmedia', 'sntrealtek'):
+            summary = smart_summary(read(['-d', kind]))
+            if summary['available']:
+                break
         if not summary['available']:
             summary['note'] = "its USB enclosure does not pass on the disk's health readings"
     return summary
@@ -1116,7 +1136,9 @@ def run_job():
                      'ptuuid': fresh.get('ptuuid'), 'model': fresh.get('model'), 'size': fresh.get('size'),
                      'addedAt': now_iso()}
             config = load_config()
-            entry['name'] = next_name(config['disks'])
+            entry['code'] = next_code([e.get('code') for e in read_ledger()] +
+                                      [d.get('code') for d in config['disks']], now_iso()[:4])
+            entry['name'] = entry['code']
             config['disks'] = [d for d in config['disks'] if d['id'] != entry['id']] + [entry]
             write_json(CONFIG_FILE, config)
             ledger_append('added', entry)
@@ -1315,7 +1337,7 @@ def cmd_telegram_detect(_args):
         raise Refused('No message yet. Open your bot, press Start, and try again.')
     settings.update(source='own', chatId=chat['id'])
     save_telegram(settings)
-    telegram_send(f'✅ AutoDisk Clone Pro on {socket.gethostname()} is connected. Backup messages will arrive here.',
+    telegram_send(f'✅ Auto Diskclone Pro on {socket.gethostname()} is connected. Backup messages will arrive here.',
                   settings=settings)
     print(json.dumps(chat))
 
@@ -1425,7 +1447,7 @@ def cmd_speedtest(args):
     if is_backup and not result['errors'] and not is_mounted(device):
         root = partition_for(device.get('children'), layout['root'])
         if root and run_cmd(['mount', root, MOUNT_POINT], check=False).returncode == 0:
-            target = os.path.join(MOUNT_POINT, '.disk-clone-speedtest')
+            target = os.path.join(MOUNT_POINT, '.auto-diskclone-speedtest')
             try:
                 seconds, r = timed_dd(['if=/dev/zero', f'of={target}', 'bs=4M', 'count=128', 'oflag=direct',
                                        'conv=fsync'], 300)
@@ -1446,6 +1468,49 @@ def cmd_speedtest(args):
     print(json.dumps(result))
 
 
+def usb_device_dir(device_name, sys_block='/sys/block'):
+    """The sysfs folder of the USB device a disk hangs from, or None."""
+    here = os.path.realpath(os.path.join(sys_block, device_name))
+    while here and here != '/' and '/usb' in here:
+        if os.path.exists(os.path.join(here, 'speed')):
+            return here
+        here = os.path.dirname(here)
+    return None
+
+
+def write_sys(path, value):
+    try:
+        with open(path, 'w') as f:
+            f.write(str(value))
+        return True
+    except OSError:
+        return False
+
+
+def cmd_rest(_args):
+    """Lets the connected backup disks rest between copies: Linux stops a disk after
+    a minute without use and starts it again by itself when it is needed. With
+    restDisks off, they stay awake."""
+    config = load_config()
+    rest = config.get('restDisks', True)
+    layout = boot_layout()
+    ids = {d['id'] for d in config['disks']}
+    done = []
+    for d in lsblk():
+        if d.get('type') != 'disk' or d.get('name') == layout['disk'] or disk_id(d) not in ids:
+            continue
+        dev = os.path.join('/sys/block', d['name'], 'device')
+        for sd in glob.glob(os.path.join(dev, 'scsi_disk', '*')):
+            write_sys(os.path.join(sd, 'manage_runtime_start_stop'), 1 if rest else 0)
+        write_sys(os.path.join(dev, 'power', 'autosuspend_delay_ms'), 60000)
+        write_sys(os.path.join(dev, 'power', 'control'), 'auto' if rest else 'on')
+        usb = usb_device_dir(d['name'])
+        if usb:
+            write_sys(os.path.join(usb, 'power', 'control'), 'auto' if rest else 'on')
+        done.append(disk_id(d))
+    print(json.dumps({'rest': rest, 'disks': done}))
+
+
 def cmd_unplugged(args):
     """A backup disk was unplugged: says so on Telegram, unless Alert Center already
     passes the plugin's warning on."""
@@ -1458,21 +1523,21 @@ def cmd_unplugged(args):
         return
     d = disk_entry(config, wanted) or {'name': 'a backup disk'}
     serial = d.get('serial') or ''
-    telegram_send(f"⚠️ Backup disk {d.get('name')} ({d.get('model') or 'disk'}"
+    telegram_send(f"⚠️ Backup disk {d.get('name')}{' [' + d['code'] + ']' if d.get('code') and d.get('code') != d.get('name') else ''} ({d.get('model') or 'disk'}"
                   f"{', serial ' + serial if serial else ''}) was unplugged from {socket.gethostname()} "
                   f"at {datetime.now().strftime('%H:%M')}.\nIf it wasn't you, find out who.",
                   settings=settings, config=config)
 
 
 def cmd_telegram_test(_args):
-    why = telegram_send(f'👋 Test message from AutoDisk Clone Pro on {socket.gethostname()}. '
+    why = telegram_send(f'👋 Test message from Auto Diskclone Pro on {socket.gethostname()}. '
                         'Backup reports will arrive here.')
     if why:
         raise Refused(why)
 
 
 def cmd_report(_args):
-    """The monthly report, started by signalk-disk-clone-report.timer."""
+    """The monthly report, started by auto-diskclone-report.timer."""
     settings = load_telegram()
     config = load_config()
     try:
@@ -1501,13 +1566,13 @@ COMMANDS = {
     'forget': cmd_forget, 'rename': cmd_rename, 'set': cmd_set, 'cancel': cmd_cancel, 'version': cmd_version,
     'smart': cmd_smart, 'telegram-set': cmd_telegram_set, 'telegram-test': cmd_telegram_test, 'report': cmd_report,
     'telegram-token': cmd_telegram_token, 'telegram-detect': cmd_telegram_detect, 'sizes': cmd_sizes,
-    'speedtest': cmd_speedtest, 'unplugged': cmd_unplugged,
+    'speedtest': cmd_speedtest, 'unplugged': cmd_unplugged, 'rest': cmd_rest,
 }
 
 
 def main(argv):
     if len(argv) < 2 or argv[1] not in COMMANDS:
-        print('usage: signalk-disk-clone-helper ' + '|'.join(COMMANDS), file=sys.stderr)
+        print('usage: auto-diskclone-helper ' + '|'.join(COMMANDS), file=sys.stderr)
         return 2
     if os.geteuid() != 0:
         print('must run as root', file=sys.stderr)

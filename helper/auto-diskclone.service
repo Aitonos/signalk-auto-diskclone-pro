@@ -1,0 +1,10 @@
+[Unit]
+Description=Clone the boot disk to a backup disk (signalk-auto-diskclone-pro)
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/auto-diskclone-helper run
+ExecStopPost=/usr/local/sbin/auto-diskclone-helper recover
+TimeoutStartSec=6h
+TimeoutStopSec=5min

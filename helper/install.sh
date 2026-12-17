@@ -1,7 +1,7 @@
 #!/bin/bash
-# One-time setup of signalk-disk-clone on the computer that runs Signal K.
+# One-time setup of signalk-auto-diskclone-pro on the computer that runs Signal K.
 # Run it with sudo from the plugin folder:
-#   sudo bash ~/.signalk/node_modules/signalk-disk-clone/helper/install.sh
+#   sudo bash ~/.signalk/node_modules/signalk-auto-diskclone-pro/helper/install.sh
 # It installs the helper, three systemd units and one sudo rule that lets the
 # Signal K user run the helper, and nothing else, as root.
 set -euo pipefail
@@ -20,15 +20,15 @@ if ! command -v rpi-clone >/dev/null && [ ! -x /usr/local/sbin/rpi-clone ]; then
   exit 1
 fi
 
-install -m 0755 -o root -g root "$here/signalk-disk-clone-helper" /usr/local/sbin/signalk-disk-clone-helper
-for unit in signalk-disk-clone.service signalk-disk-clone.timer signalk-disk-clone-recover.service \
-            signalk-disk-clone-report.service signalk-disk-clone-report.timer; do
+install -m 0755 -o root -g root "$here/auto-diskclone-helper" /usr/local/sbin/auto-diskclone-helper
+for unit in auto-diskclone.service auto-diskclone.timer auto-diskclone-recover.service \
+            auto-diskclone-report.service auto-diskclone-report.timer; do
   install -m 0644 -o root -g root "$here/$unit" "/etc/systemd/system/$unit"
 done
-install -d -m 0755 /etc/signalk-disk-clone /var/lib/signalk-disk-clone
+install -d -m 0755 /etc/auto-diskclone /var/lib/auto-diskclone
 
-if [ ! -f /etc/signalk-disk-clone/config.json ]; then
-  cat > /etc/signalk-disk-clone/config.json <<JSON
+if [ ! -f /etc/auto-diskclone/config.json ]; then
+  cat > /etc/auto-diskclone/config.json <<JSON
 {
   "disks": [],
   "excludes": ["$home/.cache", "$home/.signalk/.cache/kopia"],
@@ -39,32 +39,32 @@ if [ ! -f /etc/signalk-disk-clone/config.json ]; then
   "signalkConfigDir": "$home/.signalk"
 }
 JSON
-  chmod 0644 /etc/signalk-disk-clone/config.json
+  chmod 0644 /etc/auto-diskclone/config.json
 fi
 
 # Older setups: remember where Signal K keeps its settings (to find Alert Center).
 python3 - "$home/.signalk" <<'PY'
 import json, sys
-p = '/etc/signalk-disk-clone/config.json'
+p = '/etc/auto-diskclone/config.json'
 c = json.load(open(p))
 if not c.get('signalkConfigDir'):
     c['signalkConfigDir'] = sys.argv[1]
     json.dump(c, open(p, 'w'), indent=2)
 PY
 
-rule="/etc/sudoers.d/signalk-disk-clone"
-echo "$user ALL=(root) NOPASSWD: /usr/local/sbin/signalk-disk-clone-helper" > "$rule.new"
+rule="/etc/sudoers.d/auto-diskclone"
+echo "$user ALL=(root) NOPASSWD: /usr/local/sbin/auto-diskclone-helper" > "$rule.new"
 chmod 0440 "$rule.new"
 visudo -cf "$rule.new" >/dev/null
 mv "$rule.new" "$rule"
 
 systemctl daemon-reload
-systemctl enable signalk-disk-clone-recover.service >/dev/null
-systemctl enable --now signalk-disk-clone-report.timer >/dev/null
+systemctl enable auto-diskclone-recover.service >/dev/null
+systemctl enable --now auto-diskclone-report.timer >/dev/null
 # Fills in the record of disks and the Telegram status for the page.
-/usr/local/sbin/signalk-disk-clone-helper recover >/dev/null
+/usr/local/sbin/auto-diskclone-helper recover >/dev/null
 # Writes the schedule from the configuration and turns the timer on or off.
-/usr/local/sbin/signalk-disk-clone-helper set "$(python3 -c 'import json; print(json.dumps({"schedule": json.load(open("/etc/signalk-disk-clone/config.json"))["schedule"]}))')"
+/usr/local/sbin/auto-diskclone-helper set "$(python3 -c 'import json; print(json.dumps({"schedule": json.load(open("/etc/auto-diskclone/config.json"))["schedule"]}))')"
 command -v smartctl >/dev/null || [ -x /usr/sbin/smartctl ] || \
   echo "Optional: sudo apt install smartmontools, to see the health (SMART) of the disks."
-echo "signalk-disk-clone is set up. Open AutoDisk Clone Pro in Signal K to add a backup disk."
+echo "signalk-auto-diskclone-pro is set up. Open Auto Diskclone Pro in Signal K to add a backup disk."

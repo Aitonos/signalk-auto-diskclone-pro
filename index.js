@@ -1,4 +1,4 @@
-// signalk-disk-clone: a page and alarms for a bootable clone of the computer's
+// signalk-auto-diskclone-pro: a page and alarms for a bootable clone of the computer's
 // disk on one or two backup disks. The clone itself is run by systemd through a
 // small root helper (helper/), so it carries on while Signal K is stopped for the
 // second pass. This side only reads the helper's files and asks it to act.
@@ -10,11 +10,11 @@ const path = require('path')
 const crypto = require('crypto')
 const { execFile } = require('child_process')
 
-const ID = 'signalk-disk-clone'
-const HELPER = '/usr/local/sbin/signalk-disk-clone-helper'
-const HELPER_VERSION = 5
-const CONFIG_FILE = '/etc/signalk-disk-clone/config.json'
-const STATE_DIR = '/var/lib/signalk-disk-clone'
+const ID = 'signalk-auto-diskclone-pro'
+const HELPER = '/usr/local/sbin/auto-diskclone-helper'
+const HELPER_VERSION = 6
+const CONFIG_FILE = '/etc/auto-diskclone/config.json'
+const STATE_DIR = '/var/lib/auto-diskclone'
 const NOTIFICATION = 'notifications.diskClone'
 const HEALTH_NOTIFICATION = 'notifications.diskHealth'
 const UNPLUG_NOTIFICATION = 'notifications.backupDiskUnplugged'
@@ -84,7 +84,7 @@ const ledgerDisks = (entries) => {
     if (!e || !e.id) continue
     if (!out.has(e.id)) out.set(e.id, { id: e.id, names: [], firstSeen: e.at, lastCopy: null, copies: 0, active: true, removedAt: null })
     const d = out.get(e.id)
-    for (const k of ['serial', 'model', 'size']) if (e[k]) d[k] = e[k]
+    for (const k of ['serial', 'model', 'size', 'code']) if (e[k]) d[k] = e[k]
     if (e.name && !d.names.includes(e.name)) d.names.push(e.name)
     if (e.event === 'copy') { d.lastCopy = e.at; d.copies++ }
     if (e.event === 'added') { d.active = true; d.removedAt = null }
@@ -142,6 +142,7 @@ module.exports = (app, deps = {}) => {
   const missingOnce = new Set()
   const unplugged = new Map()
   const testedNow = new Set()
+  let rested = new Set()
   let pinFails = 0
   let pinLockedUntil = 0
   let smartBusy = false
@@ -248,7 +249,7 @@ module.exports = (app, deps = {}) => {
   }
 
   const nextRun = async () => {
-    const r = await run('systemctl', ['show', 'signalk-disk-clone.timer', '-p', 'NextElapseUSecRealtime', '--value'])
+    const r = await run('systemctl', ['show', 'auto-diskclone.timer', '-p', 'NextElapseUSecRealtime', '--value'])
     const text = r.stdout.trim()
     return text && text !== 'n/a' ? text : null
   }
@@ -292,6 +293,10 @@ module.exports = (app, deps = {}) => {
         }
       }
     }
+    // Backup disks just connected are told to rest between copies.
+    const connectedBackups = backups.filter((d) => here.has(d.id)).map((d) => d.id)
+    if (connectedBackups.some((id) => !rested.has(id))) run('sudo', ['-n', helper, 'rest'], 30000)
+    rested = new Set(connectedBackups)
     // backupsHere keeps a disk until it has been missing twice in a row
     backupsHere = new Set(backups.filter((d) => here.has(d.id) || missingOnce.has(d.id)).map((d) => d.id))
     // A disk connected for the first time in a month gets a quick read test.
@@ -349,7 +354,7 @@ module.exports = (app, deps = {}) => {
       res.status(429).json({ error: 'Too many wrong PINs. Try again in a few minutes.', pin: true })
       return false
     }
-    const given = req.headers && req.headers['x-disk-clone-pin']
+    const given = req.headers && req.headers['x-diskclone-pin']
     if (typeof given === 'string' && pinMatches(given, pinHash)) {
       pinFails = 0
       return true
@@ -372,7 +377,7 @@ module.exports = (app, deps = {}) => {
 
   const plugin = {
     id: ID,
-    name: 'AutoDisk Clone Pro',
+    name: 'Auto Diskclone Pro',
     description: 'Your boat computer, cloned and ready to swap in: automatic bootable backups, checked after every copy'
   }
 
@@ -394,7 +399,7 @@ module.exports = (app, deps = {}) => {
       resetPin: {
         type: 'boolean',
         title: 'Forgot the PIN? Tick this and save to remove it',
-        description: 'The PIN is set on the AutoDisk Clone Pro page, under Security.',
+        description: 'The PIN is set on the Auto Diskclone Pro page, under Security.',
         default: false
       },
       pinHash: { type: 'string', default: '' }
@@ -488,9 +493,10 @@ module.exports = (app, deps = {}) => {
     action('/settings', (req, res) => {
       const body = req.body || {}
       const allowed = {}
-      for (const k of ['excludes', 'stopDocker', 'checkAutopilot', 'signalkPort', 'schedule']) {
+      for (const k of ['excludes', 'stopDocker', 'checkAutopilot', 'signalkPort', 'schedule', 'restDisks']) {
         if (k in body) allowed[k] = body[k]
       }
+      if ('restDisks' in allowed) rested = new Set() // applied again at the next look
       helperCall(res, ['set', JSON.stringify(allowed)])
     })
     action('/telegram', (req, res) => {
@@ -570,6 +576,7 @@ module.exports = (app, deps = {}) => {
       saveOptions({ pinHash: '', resetPin: false }).catch(() => {})
     }
     backupsHere = null
+    rested = new Set()
     missingOnce.clear()
     pinFails = 0
     pinLockedUntil = 0

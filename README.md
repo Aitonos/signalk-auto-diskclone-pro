@@ -1,6 +1,8 @@
-# AutoDisk Clone Pro
+# Auto Diskclone Pro
 
 A full, bootable copy of the computer that runs Signal K, made on a schedule to a USB disk. If the system disk or SD card fails at sea, swap in the backup disk and it starts just as before.
+
+Each backup disk gets a short code, like 01-2026, to write on it, so you can tell your disks apart at a glance. Between copies the backup disks rest, and wake by themselves when needed.
 
 Use one backup disk, or up to three that take turns: each copy goes to the connected disk whose copy is the oldest. A disk that is not connected is simply left for later. Each disk can have a name, for example the one on a label stuck on it.
 
@@ -26,7 +28,7 @@ An optional PIN, in the plugin settings, is asked for before anything is started
 
 Choose one of these on the page:
 
-- **Same Telegram bot as Alert Center:** if you use the Alert Center plugin, AutoDisk Clone Pro sends its messages with the same bot and chat. Alert Center already passes Signal K warnings on, so a failed backup reaches you once, through Alert Center, not twice.
+- **Same Telegram bot as Alert Center:** if you use the Alert Center plugin, Auto Diskclone Pro sends its messages with the same bot and chat. Alert Center already passes Signal K warnings on, so a failed backup reaches you once, through Alert Center, not twice.
 - **Its own Telegram bot:** the page walks you through it. Create the bot with @BotFather, paste its token (checked with Telegram), open your bot and press Start (your chat is found by itself and gets a message), and send a test message. A group or a chat id typed by hand is under Advanced.
 
 The messages are sent by the helper, not by Signal K. That way you still hear about it if Signal K does not start again after a backup.
@@ -42,19 +44,19 @@ The clone is made by [rpi-clone](https://github.com/geerlingguy/rpi-clone), whic
 
 ## Setup
 
-1. Install **AutoDisk Clone Pro** from the Signal K App Store and restart Signal K.
+1. Install **Auto Diskclone Pro** from the Signal K App Store and restart Signal K.
 2. Install rpi-clone if you don't have it yet:
    ```sh
    curl -fsSL https://raw.githubusercontent.com/geerlingguy/rpi-clone/master/install | sudo bash
    ```
 3. Run the setup once, as the user Signal K runs as. The page shows the exact command, usually:
    ```sh
-   sudo bash ~/.signalk/node_modules/signalk-disk-clone/helper/install.sh
+   sudo bash ~/.signalk/node_modules/signalk-auto-diskclone-pro/helper/install.sh
    ```
    It installs a helper in `/usr/local/sbin`, five systemd units (the copy, its schedule, the start-up check and the monthly report with its timer) and one sudo rule that lets Signal K run that helper and nothing else. After updating the plugin, run it again when the page asks for it.
-4. Connect a USB disk at least as big as what the computer uses. Open **AutoDisk Clone Pro** and choose **Use as backup disk**. You type the disk's name to confirm, because everything on it is erased. The first clone is a full copy and can take an hour or more.
+4. Connect a USB disk at least as big as what the computer uses. Open **Auto Diskclone Pro** and choose **Use as backup disk**. You type the disk's name to confirm, because everything on it is erased. The first clone is a full copy and can take an hour or more.
 
-Settings live in `/etc/signalk-disk-clone/config.json`, and history and logs in `/var/lib/signalk-disk-clone/`. `helper/uninstall.sh` removes the helper, the units and the sudo rule; the backup disks are not touched.
+Settings live in `/etc/auto-diskclone/config.json`, and history and logs in `/var/lib/auto-diskclone/`. `helper/uninstall.sh` removes the helper, the units and the sudo rule; the backup disks are not touched.
 
 ## Requirements
 

@@ -45,11 +45,13 @@
 
   // Every disk is shown the same way: our name, then the hardware's name, serial number and size.
   const serialOf = (d) => (d && (d.serial || (d.id && d.id.startsWith('serial:') ? d.id.slice(7) : ''))) || ''
-  const hardware = (d) => [d.model, serialOf(d) ? 'serial ' + serialOf(d) : '', d.size ? size(d.size) : '']
-    .filter(Boolean).join(' · ')
-  const label = (d, name) => d
-    ? `<b>${esc(name || d.name || d.model || 'disk')}</b> <span class="hint">${esc(hardware(d))}</span>`
-    : '–'
+  const hardware = (d, shown) => [d.model === shown ? '' : d.model, serialOf(d) ? 'serial ' + serialOf(d) : '',
+    d.size ? size(d.size) : ''].filter(Boolean).join(' · ')
+  const label = (d, name) => {
+    if (!d) return '–'
+    const shown = name || d.name || d.model || 'disk'
+    return `<b>${esc(shown)}</b> <span class="hint">${esc(hardware(d, shown))}</span>`
+  }
   const backupName = (id) => ((state.config && state.config.disks) || []).find((d) => d.id === id)
 
   // The disk the next copy goes to: the same rule as the helper.
@@ -152,11 +154,16 @@
     const connected = new Map(state.disks.map((d) => [d.id, d]))
     const backups = config.disks || []
     const busy = (state.status || {}).state === 'running' && (state.status.disk || {}).id
+    $('disksTitle').textContent = backups.length === 1 ? 'Backup disk' : 'Backup disks'
     $('turns').textContent = backups.length >= 2
-      ? 'The disks take turns: each copy goes to the connected disk whose copy is the oldest. A disk that is not connected is simply left for later.'
+      ? `The ${backups.length} disks take turns: each copy goes to the connected disk whose copy is the oldest. A disk that is not connected is simply left for later.`
       : backups.length === 1
-        ? 'Every copy goes to this disk.'
+        ? `There is one backup disk, so every copy goes to ${backups[0].name}.`
         : 'No backup disk yet. Connect a USB disk at least as big as what this computer uses, and choose it below.'
+    const connectedBackups = backups.filter((d) => connected.has(d.id)).length
+    $('sumDisks').textContent = backups.length
+      ? `${backups.length} ${backups.length === 1 ? 'disk' : 'disks'}, ${connectedBackups} connected`
+      : 'none yet'
     $('backupDisks').innerHTML = backups.map((d) => {
       const st = state.diskState[d.id] || {}
       const here = connected.get(d.id)
@@ -309,6 +316,36 @@
     }
   }
 
+  // One line per closed section, so the state shows without opening it.
+  function renderSummaries () {
+    const s = state.status || {}
+    const last = state.history[0]
+    $('sumNow').textContent = s.state === 'running' ? 'backing up now'
+      : last ? `last ${last.result}, ${ago(last.endedAt)}` : 'no clone yet'
+    const health = state.health
+    const free = (state.config && state.config.disks || []).map((d) => (state.diskState[d.id] || {}).cloneFree).filter((x) => x != null)
+    $('sumHealth').textContent = [health ? (health.state === 'normal' ? 'healthy' : 'problems') : 'not read yet',
+      free.length ? `${size(Math.min(...free))} free on the backup ${free.length === 1 ? 'disk' : 'disks'}` : ''].filter(Boolean).join(' · ')
+    const sch = state.config && state.config.schedule
+    const ex = (state.config && state.config.excludes || []).length
+    $('sumSchedule').textContent = [sch && sch.enabled ? `${sch.days.join(', ')} at ${sch.time}` : 'not scheduled',
+      `${ex} ${ex === 1 ? 'exclusion' : 'exclusions'}`].join(' · ')
+    const t = state.telegram || {}
+    $('sumTelegram').textContent = { own: t.botName ? `own bot @${t.botName}` : 'own bot', 'alert-center': `Alert Center's bot`, off: 'off' }[t.source] || 'off'
+    const n = (state.ledger || []).length
+    $('sumLedger').textContent = `${n} ${n === 1 ? 'disk' : 'disks'}`
+    $('sumHistory').textContent = last ? `${state.history.length} ${state.history.length === 1 ? 'entry' : 'entries'}` : 'empty'
+  }
+
+  function renderExcludesNote () {
+    const notes = (state.excludes || []).map((e) => {
+      if (e.kind === 'missing') return `${e.path} is not on this computer.`
+      if (e.kind === 'folder' && e.folders) return `${e.path} has ${e.folders} ${e.folders === 1 ? 'folder' : 'folders'} inside; ${e.folders === 1 ? 'it is' : 'they are'} left out too.`
+      return ''
+    }).filter(Boolean)
+    $('excludesNote').innerHTML = notes.map((n) => `<div>⚠ ${esc(n)}</div>`).join('')
+  }
+
   function renderHistory () {
     $('history').innerHTML = state.history.map((h) => `<tr>
       <td>${esc(when(h.startedAt))}${h.kind === 'prepare' ? '<br><span class="hint">preparing a new disk</span>' : ''}</td>
@@ -345,6 +382,8 @@
     renderTelegram()
     renderLedger()
     renderHistory()
+    renderSummaries()
+    if (!dirty.options) renderExcludesNote()
     if (running && !$('log').hidden) showLog()
     schedule()
   }
@@ -525,7 +564,7 @@
       const out = new Set(chosen())
       $('folderList').innerHTML = r.folders.map((f) => `<div class="folder${out.has(f.path) ? ' out' : ''}">
           <span class="name">${esc(f.path.split('/').pop())}</span>
-          <span class="hint">${esc(size(f.size))}</span>
+          <span class="hint">${esc(size(f.size))}${f.folders ? ` · ${esc(f.folders)} ${f.folders === 1 ? 'folder' : 'folders'} inside` : ''}</span>
           <button type="button" class="secondary" data-open="${esc(f.path)}">Open</button>
           ${f.needed ? '<span class="hint">needed</span>' : `<button type="button" data-toggle="${esc(f.path)}">${out.has(f.path) ? 'Copy it' : "Don't copy"}</button>`}
         </div>`).join('') || '<p class="hint" style="padding:8px">No folders inside.</p>'

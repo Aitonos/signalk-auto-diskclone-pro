@@ -12,7 +12,7 @@
     <img src="icon.png" alt="" width="36" height="36">
     <h1>Disk Clone</h1>
     <span id="badge" class="badge"></span>
-    <a class="back" href="/admin/">Back to Signal K</a>
+    <a class="back" href="/admin/#/webapps">Back to Signal K</a>
   </header>
 
   <main>
@@ -27,10 +27,10 @@
       <p class="hint">It needs <a href="https://github.com/geerlingguy/rpi-clone" target="_blank" rel="noopener">rpi-clone</a>; if it is missing, the setup says how to install it.</p>
     </section>
 
-    <section id="now" class="card">
-      <h2>Now</h2>
+    <details id="now" class="card section" open>
+      <summary><h2>1. Now</h2><span class="sum" id="sumNow"></span></summary>
       <dl class="facts">
-        <dt>Runs from</dt><dd id="systemDisk">–</dd>
+        <dt>System runs from</dt><dd id="systemDisk">–</dd>
       </dl>
       <div id="idle">
         <dl class="facts">
@@ -38,8 +38,9 @@
           <dt>Next clone</dt><dd id="nextClone">–</dd>
         </dl>
         <button id="cloneNow">Clone now</button>
-        <p class="hint">Makes a full, bootable copy of this computer on the backup disk. If this computer's disk fails, swap in the backup disk and it starts just as before. Signal K keeps working while it copies, and stops for a couple of minutes at the end, so nothing changes while the last files are copied. Then it starts again by itself.</p>
-        <p class="hint">The first copy to a disk is complete and slow: an hour or more. After that, only what changed since the last copy is copied, which usually takes a few minutes. Each file is checked as it is copied, and at the end the copy's file system is checked and its start-up files are checked to point at the backup disk itself, so it can start on its own.</p>
+        <details class="info"><summary>A spare disk, ready to swap in</summary><p>Makes a full, bootable copy of this computer on the backup disk. If this computer's disk fails, swap in the backup disk and it starts just as before. Signal K keeps working while it copies, and stops for a couple of minutes at the end, so nothing changes while the last files are copied. Then it starts again by itself.</p></details>
+        <details class="info"><summary>Minutes, not hours, after the first copy</summary><p>The first copy to a disk is complete and slow: an hour or more. After that, only what changed since the last copy is copied, which usually takes a few minutes.</p></details>
+        <details class="info"><summary>Every copy is checked</summary><p>Each file is checked as it is copied. At the end, the copy's file system is checked, and its start-up files must point at the backup disk itself, so it can start on its own. A copy that fails these checks is reported as failed.</p></details>
       </div>
       <div id="running" hidden>
         <ol id="steps" class="steps"></ol>
@@ -50,52 +51,50 @@
         </dl>
         <button id="cancel" class="danger">Stop the copy</button>
       </div>
-    </section>
+    </details>
 
-    <section class="card">
-      <h2>Backup disks</h2>
+    <details class="card section">
+      <summary><h2>2. <span id="disksTitle">Backup disks</span></h2><span class="sum" id="sumDisks"></span></summary>
       <p id="turns" class="hint"></p>
-      <p class="tip"><b>Best practice:</b> use two external disks that take turns, so a copy that goes wrong never leaves you without a good one. For full peace of mind, keep a third one, even an old one, away from this computer, at home or elsewhere on the boat, in case of flooding or an electrical fault. Every few weeks, bring it back and plug it in: the next copy goes to it by itself and brings it up to date.</p>
+      <details class="info"><summary>Best practice: two disks, plus one far away</summary><p>Use two external disks that take turns, so a copy that goes wrong never leaves you without a good one. For full peace of mind, keep a third one, even an old one, away from this computer, at home or elsewhere on the boat, in case of flooding or an electrical fault. Every few weeks, bring it back and plug it in: the next copy goes to it by itself and brings it up to date.</p></details>
       <div id="backupDisks"></div>
       <h3>Other disks connected</h3>
       <div id="otherDisks"></div>
       <h3>Other disks connected before</h3>
       <div id="beforeDisks"></div>
-    </section>
+    </details>
 
-    <section class="card">
-      <h2>Disk health</h2>
+    <details class="card section">
+      <summary><h2>3. Disk health and space</h2><span class="sum" id="sumHealth"></span></summary>
+      <h3>Health</h3>
       <div id="health"></div>
       <button id="readSmart" class="secondary">Read again</button>
-      <p class="hint">The disks' own health readings (SMART), read once a day. NVMe disks also report how worn they are. Many USB enclosures don't pass these readings on; the page then says so.</p>
-    </section>
-
-    <section class="card">
-      <h2>Space</h2>
+      <details class="info"><summary>Know a disk is failing before it fails</summary><p>The disks' own health readings (SMART), read once a day. NVMe disks also report how worn they are. A disk that reports problems raises a Signal K warning. Many USB enclosures don't pass these readings on; the page then says so.</p></details>
+      <h3>Space</h3>
       <div id="space"></div>
-    </section>
+    </details>
 
-    <section class="card">
-      <h2>Schedule</h2>
+    <details class="card section">
+      <summary><h2>4. When and what to copy</h2><span class="sum" id="sumSchedule"></span></summary>
+      <h3>Schedule</h3>
       <label class="row"><input type="checkbox" id="schedEnabled"> Copy automatically</label>
       <div id="schedDays" class="days"></div>
       <label class="row">At <input type="time" id="schedTime" value="04:30"></label>
       <button id="saveSchedule">Save schedule</button>
-    </section>
-
-    <section class="card">
-      <h2>Options</h2>
+      <h3>Options</h3>
       <label class="row"><input type="checkbox" id="checkAutopilot"> Don't copy while the autopilot is steering</label>
       <label class="row"><input type="checkbox" id="stopDocker"> Also stop Docker apps, such as Home Assistant, for those last minutes</label>
-      <label for="excludes">Folders not to copy, one per line. Only for things that rebuild themselves, such as caches.</label>
+      <label for="excludes" class="field"><b>Excluded folders and files</b></label>
+      <details class="info"><summary>What to leave out</summary><p>Left out of every copy, one path per line. A folder is left out with everything inside it. Use it for what you can do without after a disk failure: caches, downloads, charts you can download again. Folders the copy needs to start cannot be left out.</p></details>
       <textarea id="excludes" rows="4" spellcheck="false"></textarea>
+      <div id="excludesNote" class="hint"></div>
       <button id="chooseFolders" class="secondary">Choose folders…</button>
       <button id="saveOptions">Save options</button>
-    </section>
+    </details>
 
-    <section class="card">
-      <h2>Telegram messages</h2>
-      <p class="hint">A message after each backup: how long it took, how big the copy is and how much space is left on the disk. And on the 1st of each month, a report of every backup disk and how recent its copy is.</p>
+    <details class="card section">
+      <summary><h2>5. Telegram messages</h2><span class="sum" id="sumTelegram"></span></summary>
+      <details class="info"><summary>Your backups, on your phone</summary><p>A message after each backup: how long it took, how big the copy is and how much space is left on the disk. And on the 1st of each month, a report of every backup disk and how recent its copy is.</p></details>
       <label class="row"><input type="radio" name="tgSource" value="off"> Off</label>
       <label class="row" id="tgAlertCenterRow"><input type="radio" name="tgSource" value="alert-center"> Same Telegram bot as Alert Center <select id="tgNotifier"></select></label>
       <label class="row"><input type="radio" name="tgSource" value="own"> Its own Telegram bot</label>
@@ -125,30 +124,27 @@
       <p id="tgNote" class="hint"></p>
       <button id="saveTelegram">Save</button>
       <button id="testTelegram" class="secondary">Send a test message</button>
-    </section>
+    </details>
 
-    <section class="card">
-      <h2>Every disk this computer has copied to</h2>
-      <p class="hint">A permanent record. A disk stays on it after it is removed from the backup disks, so you can always tell which disk may still hold an older copy, even one you forgot about. It can't be edited from this page, and the file on this computer only takes new lines.</p>
+    <details class="card section">
+      <summary><h2>6. Every disk this computer has copied to</h2><span class="sum" id="sumLedger"></span></summary>
+      <details class="info"><summary>Never lose track of a copy</summary><p>A permanent record. A disk stays on it after it is removed from the backup disks, so you can always tell which disk may still hold an older copy, even one you forgot about. It can't be edited from this page, and the file on this computer only takes new lines.</p></details>
       <table>
         <thead><tr><th>Disk</th><th>Copies</th><th>Last copy</th><th>Now</th></tr></thead>
         <tbody id="ledger"></tbody>
       </table>
-    </section>
+    </details>
 
-    <section class="card">
-      <h2>History</h2>
+    <details class="card section">
+      <summary><h2>7. History and log</h2><span class="sum" id="sumHistory"></span></summary>
       <table>
         <thead><tr><th>Started</th><th>Disk</th><th>Took</th><th>Result</th></tr></thead>
         <tbody id="history"></tbody>
       </table>
-    </section>
-
-    <section class="card">
-      <h2>Log of the last clone</h2>
+      <h3>Log of the last clone</h3>
       <button id="showLog" class="secondary">Show log</button>
       <pre id="log" class="log" hidden></pre>
-    </section>
+    </details>
   </main>
 
   <dialog id="prepareDialog">

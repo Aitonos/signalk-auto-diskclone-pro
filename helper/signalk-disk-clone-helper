@@ -1319,6 +1319,15 @@ def cmd_telegram_detect(_args):
     print(json.dumps(chat))
 
 
+def count_folders(path):
+    """How many folders there are directly inside `path`."""
+    try:
+        with os.scandir(path) as entries:
+            return sum(1 for e in entries if e.is_dir(follow_symlinks=False))
+    except OSError:
+        return None
+
+
 def cmd_sizes(args):
     """Sizes of the folders inside one folder, on the system disk, for choosing what not to copy."""
     if len(args) != 1:
@@ -1333,7 +1342,8 @@ def cmd_sizes(args):
     for line in r.stdout.splitlines():
         size, _, path = line.partition('\t')
         if path and path != folder and size.isdigit():
-            rows.append({'path': path, 'size': int(size), 'needed': bool(exclude_problem(path, needed))})
+            rows.append({'path': path, 'size': int(size), 'needed': bool(exclude_problem(path, needed)),
+                         'folders': count_folders(path)})
     rows.sort(key=lambda x: -x['size'])
     print(json.dumps({'folder': folder, 'folders': rows[:60]}))
 

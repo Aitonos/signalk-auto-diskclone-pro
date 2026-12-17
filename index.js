@@ -61,6 +61,19 @@ const assess = ({ config, history, diskState, now, maxDays }) => {
   return { state: 'normal', message: 'Disk clones are fine' }
 }
 
+// What an excluded path is on this computer: a folder (with how many folders are
+// directly inside it), a file, or nothing.
+const describeExclude = (p) => {
+  let st
+  try { st = fs.lstatSync(p) } catch (e) { return { path: p, kind: e.code === 'ENOENT' ? 'missing' : 'unknown' } }
+  if (!st.isDirectory()) return { path: p, kind: 'file' }
+  try {
+    return { path: p, kind: 'folder', folders: fs.readdirSync(p, { withFileTypes: true }).filter((e) => e.isDirectory()).length }
+  } catch (e) {
+    return { path: p, kind: 'folder', folders: null }
+  }
+}
+
 // One line per disk this computer has ever copied to, from the append-only record.
 // Same rules as ledger_disks() in the helper.
 const ledgerDisks = (entries) => {
@@ -365,6 +378,7 @@ module.exports = (app, deps = {}) => {
         nextRun: await nextRun(),
         alarm: f.config ? assess({ config: f.config, history: f.history, diskState: f.diskState, now: now(), maxDays }) : null,
         health: f.smart ? assessHealth({ smart: f.smart, config: f.config }) : null,
+        excludes: ((f.config && f.config.excludes) || []).map((p) => describeExclude(p)),
         smart: f.smart,
         smartBusy,
         ledger,
@@ -472,3 +486,4 @@ module.exports.assess = assess
 module.exports.assessHealth = assessHealth
 module.exports.ledgerDisks = ledgerDisks
 module.exports.diskId = diskId
+module.exports.describeExclude = describeExclude

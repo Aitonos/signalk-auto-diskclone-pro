@@ -1,6 +1,6 @@
 {
   "name": "signalk-disk-clone",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A bootable copy of the computer that runs Signal K, on one or two backup disks that take turns, with a page to follow it and a warning when it falls behind",
   "main": "index.js",
   "keywords": [

@@ -12,6 +12,7 @@
     <img src="icon.png" alt="" width="36" height="36">
     <h1>Disk Clone</h1>
     <span id="badge" class="badge"></span>
+    <a class="back" href="/admin/">Back to Signal K</a>
   </header>
 
   <main>
@@ -35,6 +36,7 @@
         </dl>
         <button id="cloneNow">Clone now</button>
         <p class="hint">Makes a full, bootable copy of this computer on the backup disk. If this computer's disk fails, swap in the backup disk and it starts just as before. Signal K keeps working while it copies, and stops for a couple of minutes at the end, so nothing changes while the last files are copied. Then it starts again by itself.</p>
+        <p class="hint">The first copy to a disk is complete and slow: an hour or more. After that, only what changed since the last copy is copied, which usually takes a few minutes. Each file is checked as it is copied, and at the end the copy's file system is checked and its start-up files are checked to point at the backup disk itself, so it can start on its own.</p>
       </div>
       <div id="running" hidden>
         <ol id="steps" class="steps"></ol>
@@ -57,6 +59,13 @@
     </section>
 
     <section class="card">
+      <h2>Disk health</h2>
+      <div id="health"></div>
+      <button id="readSmart" class="secondary">Read again</button>
+      <p class="hint">The disks' own health readings (SMART), read once a day. NVMe disks also report how worn they are. Many USB enclosures don't pass these readings on; the page then says so.</p>
+    </section>
+
+    <section class="card">
       <h2>Space</h2>
       <div id="space"></div>
     </section>
@@ -76,6 +85,34 @@
       <label for="excludes">Folders not to copy, one per line. Only for things that rebuild themselves, such as caches.</label>
       <textarea id="excludes" rows="4" spellcheck="false"></textarea>
       <button id="saveOptions">Save options</button>
+    </section>
+
+    <section class="card">
+      <h2>Telegram messages</h2>
+      <p class="hint">A message after each backup: how long it took, how big the copy is and how much space is left on the disk. And on the 1st of each month, a report of every backup disk and how recent its copy is.</p>
+      <label class="row"><input type="radio" name="tgSource" value="off"> Off</label>
+      <label class="row" id="tgAlertCenterRow"><input type="radio" name="tgSource" value="alert-center"> Same Telegram bot as Alert Center <select id="tgNotifier"></select></label>
+      <label class="row"><input type="radio" name="tgSource" value="own"> Its own Telegram bot</label>
+      <div id="tgOwn" class="indent">
+        <label for="tgToken">Bot token</label>
+        <input id="tgToken" type="password" autocomplete="off" spellcheck="false">
+        <label for="tgChat">Chat id</label>
+        <input id="tgChat" autocomplete="off" spellcheck="false" placeholder="for example 123456789">
+      </div>
+      <label class="row"><input type="checkbox" id="tgEachCopy"> After each backup</label>
+      <label class="row"><input type="checkbox" id="tgMonthly"> Monthly report, on the 1st at 09:00</label>
+      <p id="tgNote" class="hint"></p>
+      <button id="saveTelegram">Save</button>
+      <button id="testTelegram" class="secondary">Send a test message</button>
+    </section>
+
+    <section class="card">
+      <h2>Every disk this computer has copied to</h2>
+      <p class="hint">A permanent record. A disk stays on it after it is removed from the backup disks, so you can always tell which disk may still hold an older copy, even one you forgot about. It can't be edited from this page, and the file on this computer only takes new lines.</p>
+      <table>
+        <thead><tr><th>Disk</th><th>Copies</th><th>Last copy</th><th>Now</th></tr></thead>
+        <tbody id="ledger"></tbody>
+      </table>
     </section>
 
     <section class="card">

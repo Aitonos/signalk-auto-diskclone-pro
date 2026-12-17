@@ -7,16 +7,21 @@
 
 const fs = require('fs')
 const path = require('path')
+const crypto = require('crypto')
 const { execFile } = require('child_process')
 
 const ID = 'signalk-disk-clone'
 const HELPER = '/usr/local/sbin/signalk-disk-clone-helper'
-const HELPER_VERSION = 2
+const HELPER_VERSION = 3
 const CONFIG_FILE = '/etc/signalk-disk-clone/config.json'
 const STATE_DIR = '/var/lib/signalk-disk-clone'
 const NOTIFICATION = 'notifications.diskClone'
-const CHECK_MS = 10 * 60 * 1000
+const HEALTH_NOTIFICATION = 'notifications.diskHealth'
+const CHECK_MS = 60 * 1000 // only reads a few small files
 const DAY_MS = 24 * 60 * 60 * 1000
+const SMART_RETRY_MS = 6 * 60 * 60 * 1000
+const PIN_TRIES = 5
+const PIN_LOCK_MS = 5 * 60 * 1000
 
 const runFile = (file, args, timeout = 30000) => new Promise((resolve) => {
   execFile(file, args, { timeout }, (error, stdout, stderr) => {
@@ -54,6 +59,42 @@ const assess = ({ config, history, diskState, now, maxDays }) => {
   return { state: 'normal', message: 'Disk clones are fine' }
 }
 
+// One line per disk this computer has ever copied to, from the append-only record.
+// Same rules as ledger_disks() in the helper.
+const ledgerDisks = (entries) => {
+  const out = new Map()
+  for (const e of entries || []) {
+    if (!e || !e.id) continue
+    if (!out.has(e.id)) out.set(e.id, { id: e.id, names: [], firstSeen: e.at, lastCopy: null, copies: 0, active: true, removedAt: null })
+    const d = out.get(e.id)
+    for (const k of ['serial', 'model', 'size']) if (e[k]) d[k] = e[k]
+    if (e.name && !d.names.includes(e.name)) d.names.push(e.name)
+    if (e.event === 'copy') { d.lastCopy = e.at; d.copies++ }
+    if (e.event === 'added') { d.active = true; d.removedAt = null }
+    if (e.event === 'removed') { d.active = false; d.removedAt = e.at }
+  }
+  return [...out.values()]
+}
+
+// The health warning, from the helper's SMART readings. Pure, so it can be tested.
+const assessHealth = ({ smart, config }) => {
+  const problems = []
+  const system = smart && smart.system
+  if (system && (system.problems || []).length) problems.push(`this computer's disk: ${system.problems.join(', ')}`)
+  for (const d of (config && config.disks) || []) {
+    const s = smart && smart.disks && smart.disks[d.id]
+    if (s && (s.problems || []).length) problems.push(`${d.name}: ${s.problems.join(', ')}`)
+  }
+  if (!problems.length) return { state: 'normal', message: 'The disks are healthy' }
+  return { state: 'warn', message: `Disk health: ${problems.join('; ')}` }
+}
+
+const sameText = (a, b) => {
+  const ha = crypto.createHash('sha256').update(String(a)).digest()
+  const hb = crypto.createHash('sha256').update(String(b)).digest()
+  return crypto.timingSafeEqual(ha, hb)
+}
+
 module.exports = (app, deps = {}) => {
   const run = deps.run || runFile
   const now = deps.now || Date.now
@@ -62,8 +103,13 @@ module.exports = (app, deps = {}) => {
   const helper = deps.helper || HELPER
   const every = deps.every || setInterval
   let timer = null
-  let lastAlarm = null
+  const lastSent = {}
   let maxDays = 14
+  let pin = ''
+  let pinFails = 0
+  let pinLockedUntil = 0
+  let smartBusy = false
+  let smartTried = 0
 
   const readJson = (file, fallback) => {
     try {
@@ -77,8 +123,22 @@ module.exports = (app, deps = {}) => {
     config: readJson(configFile, null),
     status: readJson(path.join(stateDir, 'status.json'), {}),
     history: readJson(path.join(stateDir, 'history.json'), []),
-    diskState: readJson(path.join(stateDir, 'disks.json'), {})
+    diskState: readJson(path.join(stateDir, 'disks.json'), {}),
+    smart: readJson(path.join(stateDir, 'smart.json'), null),
+    telegram: readJson(path.join(stateDir, 'telegram.json'), null)
   })
+
+  const readLedger = () => {
+    let text = ''
+    try {
+      text = fs.readFileSync(path.join(stateDir, 'ledger.jsonl'), 'utf8')
+    } catch (e) { return [] }
+    const out = []
+    for (const line of text.split('\n')) {
+      try { if (line.trim()) out.push(JSON.parse(line)) } catch (e) { /* skip a broken line */ }
+    }
+    return out
+  }
 
   const setupCommand = `sudo bash ${path.join(__dirname, 'helper', 'install.sh')}`
 
@@ -128,14 +188,14 @@ module.exports = (app, deps = {}) => {
     return text && text !== 'n/a' ? text : null
   }
 
-  const publish = (alarm) => {
+  const publish = (alarm, where = NOTIFICATION) => {
     const key = `${alarm.state}|${alarm.message}`
-    if (key === lastAlarm) return // a warning sounds once, and again only when it changes
-    lastAlarm = key
+    if (key === lastSent[where]) return // a warning sounds once, and again only when it changes
+    lastSent[where] = key
     app.handleMessage(ID, {
       updates: [{
         values: [{
-          path: NOTIFICATION,
+          path: where,
           value: {
             state: alarm.state,
             method: alarm.state === 'normal' ? [] : ['visual'],
@@ -151,6 +211,11 @@ module.exports = (app, deps = {}) => {
     const f = files()
     if (!f.config) return
     publish(assess({ config: f.config, history: f.history, diskState: f.diskState, now: now(), maxDays }))
+    if (f.smart) publish(assessHealth({ smart: f.smart, config: f.config }), HEALTH_NOTIFICATION)
+    const smartAge = f.smart && f.smart.at ? now() - Date.parse(f.smart.at) : Infinity
+    if (!(smartAge < DAY_MS) && !smartBusy && f.status.state !== 'running' && now() - smartTried > SMART_RETRY_MS) {
+      refreshSmart()
+    }
     const last = f.history[0]
     if (app.setPluginStatus) {
       if (f.status.state === 'running') app.setPluginStatus(`Cloning: ${f.status.phase}`)
@@ -159,8 +224,40 @@ module.exports = (app, deps = {}) => {
     }
   }
 
-  const helperCall = async (res, args) => {
-    const r = await run('sudo', ['-n', helper, ...args], 60000)
+  // Reads the disks' SMART values once a day; a busy USB disk can take a while.
+  const refreshSmart = async () => {
+    smartBusy = true
+    smartTried = now()
+    try {
+      return await run('sudo', ['-n', helper, 'smart'], 180000)
+    } finally {
+      smartBusy = false
+    }
+  }
+
+  // The optional PIN: asked for every action, never for looking.
+  const pinOk = (req, res) => {
+    if (!pin) return true
+    if (now() < pinLockedUntil) {
+      res.status(429).json({ error: 'Too many wrong PINs. Try again in a few minutes.', pin: true })
+      return false
+    }
+    const given = req.headers && req.headers['x-disk-clone-pin']
+    if (typeof given === 'string' && sameText(given, pin)) {
+      pinFails = 0
+      return true
+    }
+    if (given) pinFails++
+    if (pinFails >= PIN_TRIES) {
+      pinFails = 0
+      pinLockedUntil = now() + PIN_LOCK_MS
+    }
+    res.status(403).json({ error: given ? 'Wrong PIN' : 'This needs the PIN', pin: true })
+    return false
+  }
+
+  const helperCall = async (res, args, timeout = 60000) => {
+    const r = await run('sudo', ['-n', helper, ...args], timeout)
     if (r.code !== 0) return res.status(400).json({ error: (r.stderr || r.stdout).trim() || 'The helper refused' })
     setTimeout(check, 2000)
     res.json({ ok: true })
@@ -181,15 +278,29 @@ module.exports = (app, deps = {}) => {
         description: '0 turns this warning off. A failed clone always warns.',
         minimum: 0,
         default: 14
+      },
+      pin: {
+        type: 'string',
+        title: 'PIN for the Disk Clone page (optional)',
+        description: 'When set, the page asks for it before starting, cancelling or changing anything. ' +
+          'Looking stays open to Signal K administrators. Leave empty for no PIN.',
+        default: ''
       }
     }
   }
+
+  plugin.uiSchema = { pin: { 'ui:widget': 'password' } }
 
   // Signal K only lets a logged in administrator reach these routes.
   plugin.registerWithRouter = (router) => {
     router.get('/state', async (req, res) => {
       const f = files()
       const setup = await setupState()
+      const ledger = ledgerDisks(readLedger())
+      const disks = (await listDisks(f.config)).map((d) => {
+        const known = ledger.find((l) => l.id === d.id)
+        return known ? { ...d, usedBefore: known.names } : d
+      })
       res.json({
         setup,
         setupCommand,
@@ -197,10 +308,16 @@ module.exports = (app, deps = {}) => {
         status: f.status,
         history: f.history.slice(0, 20),
         diskState: f.diskState,
-        disks: await listDisks(f.config),
+        disks,
         boot: bootUsage(),
         nextRun: await nextRun(),
-        alarm: f.config ? assess({ config: f.config, history: f.history, diskState: f.diskState, now: now(), maxDays }) : null
+        alarm: f.config ? assess({ config: f.config, history: f.history, diskState: f.diskState, now: now(), maxDays }) : null,
+        health: f.smart ? assessHealth({ smart: f.smart, config: f.config }) : null,
+        smart: f.smart,
+        smartBusy,
+        ledger,
+        telegram: f.telegram,
+        pinRequired: Boolean(pin)
       })
     })
     router.get('/log', (req, res) => {
@@ -210,24 +327,26 @@ module.exports = (app, deps = {}) => {
       } catch (e) { /* no clone yet */ }
       res.type('text/plain').send(text.split('\n').slice(-300).join('\n'))
     })
-    router.post('/clone', (req, res) => helperCall(res, ['start']))
-    router.post('/cancel', (req, res) => helperCall(res, ['cancel']))
-    router.post('/prepare', (req, res) => {
+    // Every action needs the PIN when one is set.
+    const action = (p, handler) => router.post(p, (req, res) => { if (pinOk(req, res)) handler(req, res) })
+    action('/clone', (req, res) => helperCall(res, ['start']))
+    action('/cancel', (req, res) => helperCall(res, ['cancel']))
+    action('/prepare', (req, res) => {
       const { id, path: device } = req.body || {}
       if (typeof id !== 'string' || typeof device !== 'string') return res.status(400).json({ error: 'id and path are needed' })
       helperCall(res, ['prepare', id, device])
     })
-    router.post('/forget', (req, res) => {
+    action('/forget', (req, res) => {
       const { id } = req.body || {}
       if (typeof id !== 'string') return res.status(400).json({ error: 'id is needed' })
       helperCall(res, ['forget', id])
     })
-    router.post('/rename', (req, res) => {
+    action('/rename', (req, res) => {
       const { id, name } = req.body || {}
       if (typeof id !== 'string' || typeof name !== 'string') return res.status(400).json({ error: 'id and name are needed' })
       helperCall(res, ['rename', id, name])
     })
-    router.post('/settings', (req, res) => {
+    action('/settings', (req, res) => {
       const body = req.body || {}
       const allowed = {}
       for (const k of ['excludes', 'stopDocker', 'checkAutopilot', 'signalkPort', 'schedule']) {
@@ -235,12 +354,31 @@ module.exports = (app, deps = {}) => {
       }
       helperCall(res, ['set', JSON.stringify(allowed)])
     })
+    action('/telegram', (req, res) => {
+      const body = req.body || {}
+      const allowed = {}
+      for (const k of ['source', 'notifier', 'botToken', 'chatId', 'eachCopy', 'monthly']) {
+        if (k in body) allowed[k] = body[k]
+      }
+      helperCall(res, ['telegram-set', JSON.stringify(allowed)])
+    })
+    action('/telegram-test', (req, res) => helperCall(res, ['telegram-test']))
+    action('/smart', async (req, res) => {
+      if (smartBusy) return res.status(409).json({ error: 'The disks are being read already' })
+      const r = await refreshSmart()
+      if (r.code !== 0) return res.status(400).json({ error: (r.stderr || r.stdout).trim() || 'The helper refused' })
+      check()
+      res.json({ ok: true })
+    })
   }
 
   plugin.start = (options) => {
     maxDays = Math.max(0, Number(options && options.maxDays) || 0)
     if (!(options && 'maxDays' in options)) maxDays = 14
-    lastAlarm = null
+    pin = String((options && options.pin) || '').trim()
+    pinFails = 0
+    pinLockedUntil = 0
+    for (const k of Object.keys(lastSent)) delete lastSent[k]
     clearInterval(timer)
     timer = every(check, CHECK_MS)
     check()
@@ -258,4 +396,6 @@ module.exports = (app, deps = {}) => {
 }
 
 module.exports.assess = assess
+module.exports.assessHealth = assessHealth
+module.exports.ledgerDisks = ledgerDisks
 module.exports.diskId = diskId

@@ -10,21 +10,35 @@ Use one backup disk, or up to three that take turns: each copy goes to the conne
 
 - **Now:** the last clone and the next one. While a clone runs, each step, how long it has taken and what it is copying.
 - **Backup disks:** each disk with its name, whether it is connected and its last good copy. Disks can be renamed, and other connected disks can be made backup disks from here.
+- **Disk health:** the disks' own health readings (SMART), read once a day: whether a disk reports problems, and for NVMe disks how worn they are. Many USB enclosures don't pass these readings on; the page then says so.
 - **Space:** how much this computer uses, and the space used and free on each backup disk after its last clone.
 - **Schedule:** the days and the time, or off.
 - **Options:** folders not to copy (caches that rebuild themselves), whether to also stop Docker apps such as Home Assistant for the last minutes, and whether to wait while the autopilot is steering.
+- **Telegram messages:** a message after each backup (how long it took, how big the copy is, the space left on the disk) and a report on the 1st of each month of every backup disk and how recent its copy is.
+- **Every disk this computer has copied to:** a permanent record. A disk stays on it after it is removed from the backup disks, so you can always tell which disk may still hold an older copy. It can't be edited from the page, and the file only takes new lines (`chattr +a`).
 - **History** of the last clones, and the **log** of the last one.
 
-A Signal K warning (`notifications.diskClone`) goes out when a clone fails, or when the newest good clone is older than you set (14 days by default). It goes out once, not over and over. To get it on your phone, use a plugin that forwards notifications.
+A Signal K warning (`notifications.diskClone`) goes out when a clone fails, or when the newest good clone is older than you set (14 days by default), and another one (`notifications.diskHealth`) when a disk reports health problems. Each goes out once, not over and over.
+
+An optional PIN, in the plugin settings, is asked for before anything is started, stopped or changed from the page.
+
+## Telegram
+
+Choose one of these on the page:
+
+- **Same Telegram bot as Alert Center:** if you use the Alert Center plugin, Disk Clone sends its messages with the same bot and chat. Alert Center already passes Signal K warnings on, so a failed backup reaches you once, through Alert Center, not twice.
+- **Its own Telegram bot:** a bot token from @BotFather and your chat id.
+
+The messages are sent by the helper, not by Signal K. That way you still hear about it if Signal K does not start again after a backup.
 
 ## How a copy works
 
 1. It checks that a backup disk is connected and that the autopilot is not steering.
 2. It copies everything while Signal K keeps working.
 3. It stops Signal K for a couple of minutes, and your Docker apps if you chose so, and copies what changed in the meantime. That way nothing is copied halfway through being written.
-4. It starts everything again and checks the copy.
+4. It starts everything again and checks the copy: fsck on its file system, and its start-up files (`cmdline.txt`, `fstab`) must point at the backup disk itself, or the copy could not start on its own. A copy that fails these checks is reported as failed.
 
-The clone is made by [rpi-clone](https://github.com/geerlingguy/rpi-clone). It copies only what changed since the last clone, so after the first one a clone is quick. The copy runs as a systemd service, not inside Signal K, so it carries on while Signal K is stopped. Anything it stopped is started again at the end, if the clone is stopped, and at the next boot after a power cut.
+The clone is made by [rpi-clone](https://github.com/geerlingguy/rpi-clone), which uses rsync. The first copy to a disk is complete and slow, an hour or more. After that only what changed since the last copy is copied, usually in a few minutes. rsync checks each file as it copies it. The copy runs as a systemd service, not inside Signal K, so it carries on while Signal K is stopped. Anything it stopped is started again at the end, if the clone is stopped, and at the next boot after a power cut.
 
 ## Setup
 
@@ -37,7 +51,7 @@ The clone is made by [rpi-clone](https://github.com/geerlingguy/rpi-clone). It c
    ```sh
    sudo bash ~/.signalk/node_modules/signalk-disk-clone/helper/install.sh
    ```
-   It installs a helper in `/usr/local/sbin`, three systemd units and one sudo rule that lets Signal K run that helper and nothing else.
+   It installs a helper in `/usr/local/sbin`, five systemd units (the copy, its schedule, the start-up check and the monthly report with its timer) and one sudo rule that lets Signal K run that helper and nothing else. After updating the plugin, run it again when the page asks for it.
 4. Connect a USB disk at least as big as what the computer uses. Open **Disk Clone** and choose **Use as backup disk**. You type the disk's name to confirm, because everything on it is erased. The first clone is a full copy and can take an hour or more.
 
 Settings live in `/etc/signalk-disk-clone/config.json`, and history and logs in `/var/lib/signalk-disk-clone/`. `helper/uninstall.sh` removes the helper, the units and the sudo rule; the backup disks are not touched.
@@ -46,6 +60,7 @@ Settings live in `/etc/signalk-disk-clone/config.json`, and history and logs in 
 
 - A Raspberry Pi (or another Linux computer) that boots from an SD card, NVMe or USB disk, with Signal K installed as a systemd service (`signalk.service`), as OpenPlotter and the Signal K installer set it up.
 - python3, rpi-clone, and a logged-in Signal K administrator to use the page.
+- Optional: smartmontools (`sudo apt install smartmontools`) for the disk health readings.
 
 ## Test a backup disk
 

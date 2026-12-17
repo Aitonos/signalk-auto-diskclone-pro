@@ -176,3 +176,194 @@ class Partitions(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Ledger(unittest.TestCase):
+    def test_every_disk_stays_in_the_record(self):
+        entries = [
+            {'at': '2026-12-01T10:00:00+00:00', 'event': 'added', 'id': 'serial:AAA', 'name': 'Disk 1',
+             'serial': 'AAA', 'model': 'Tech', 'size': 256000000000},
+            {'at': '2026-12-06T04:40:00+00:00', 'event': 'copy', 'id': 'serial:AAA', 'name': 'Disk 1'},
+            {'at': '2026-12-07T10:00:00+00:00', 'event': 'renamed', 'id': 'serial:AAA', 'name': 'Boat disk'},
+            {'at': '2026-12-13T04:40:00+00:00', 'event': 'copy', 'id': 'serial:AAA', 'name': 'Boat disk'},
+            {'at': '2026-12-14T10:00:00+00:00', 'event': 'removed', 'id': 'serial:AAA', 'name': 'Boat disk'},
+            {'at': '2026-12-15T10:00:00+00:00', 'event': 'added', 'id': 'serial:BBB', 'name': 'Disk 2'},
+            {'event': 'copy'},
+        ]
+        disks = helper.ledger_disks(entries)
+        self.assertEqual([d['id'] for d in disks], ['serial:AAA', 'serial:BBB'])
+        a = disks[0]
+        self.assertEqual(a['names'], ['Disk 1', 'Boat disk'])
+        self.assertEqual(a['copies'], 2)
+        self.assertEqual(a['lastCopy'], '2026-12-13T04:40:00+00:00')
+        self.assertFalse(a['active'])
+        self.assertEqual(a['removedAt'], '2026-12-14T10:00:00+00:00')
+        self.assertEqual(a['model'], 'Tech')
+        self.assertTrue(disks[1]['active'])
+        self.assertEqual(disks[1]['copies'], 0)
+
+    def test_a_disk_added_again_is_active_again(self):
+        entries = [{'at': '1', 'event': 'added', 'id': 'serial:AAA'},
+                   {'at': '2', 'event': 'removed', 'id': 'serial:AAA'},
+                   {'at': '3', 'event': 'added', 'id': 'serial:AAA'}]
+        d = helper.ledger_disks(entries)[0]
+        self.assertTrue(d['active'])
+        self.assertIsNone(d['removedAt'])
+
+
+NVME = {'model_name': 'NVMe 256', 'serial_number': 'X1', 'smart_status': {'passed': True},
+        'temperature': {'current': 41}, 'power_on_time': {'hours': 1234},
+        'nvme_smart_health_information_log': {'percentage_used': 3, 'media_errors': 0, 'available_spare': 100}}
+ATA = {'model_name': 'SSD', 'smart_status': {'passed': True}, 'temperature': {'current': 30},
+       'ata_smart_attributes': {'table': [{'id': 5, 'raw': {'value': 8}}, {'id': 197, 'raw': {'value': 0}},
+                                          {'id': 198, 'raw': {'value': 0}}]}}
+NONE = {'smartctl': {'messages': [{'string': '/dev/sda: Unknown USB bridge'}]}}
+
+
+class Smart(unittest.TestCase):
+    def test_nvme(self):
+        s = helper.smart_summary(NVME)
+        self.assertEqual(s['kind'], 'nvme')
+        self.assertTrue(s['available'])
+        self.assertEqual(s['problems'], [])
+        self.assertEqual(helper.smart_line(s), 'healthy, 3% worn, 41 °C')
+
+    def test_worn_out_nvme(self):
+        data = dict(NVME, nvme_smart_health_information_log={'percentage_used': 95, 'media_errors': 2})
+        s = helper.smart_summary(data)
+        self.assertEqual(s['problems'], ['it has used 95% of its rated life', '2 media errors'])
+
+    def test_ata_with_reallocated_sectors(self):
+        s = helper.smart_summary(ATA)
+        self.assertEqual(s['kind'], 'ata')
+        self.assertEqual(s['problems'], ['8 reallocated sectors'])
+
+    def test_failing(self):
+        s = helper.smart_summary(dict(ATA, smart_status={'passed': False}))
+        self.assertIn('the disk reports that it is failing', s['problems'])
+
+    def test_usb_bridge_without_smart(self):
+        s = helper.smart_summary(NONE)
+        self.assertFalse(s['available'])
+        self.assertEqual(s['note'], '/dev/sda: Unknown USB bridge')
+        self.assertEqual(helper.smart_line(s), '/dev/sda: Unknown USB bridge')
+        self.assertEqual(helper.smart_summary({})['note'], 'this disk does not report SMART values')
+
+
+class Checks(unittest.TestCase):
+    FSTAB = 'proc /proc proc defaults 0 0\nPARTUUID=67fcd33b-01 /boot/firmware vfat defaults 0 2\n' \
+            'PARTUUID=67fcd33b-02 / ext4 defaults,noatime 0 1\n'
+
+    def test_a_copy_that_points_at_itself(self):
+        cmdline = 'console=tty1 root=PARTUUID=67fcd33b-02 rootfstype=ext4 fsck.repair=yes rootwait'
+        self.assertEqual(helper.boot_check(cmdline, self.FSTAB, '67FCD33B'), [])
+
+    def test_a_copy_that_points_at_this_computer(self):
+        cmdline = 'root=PARTUUID=a1b2c3d4-02 rootwait'
+        self.assertEqual(helper.boot_check(cmdline, self.FSTAB.replace('67fcd33b', 'a1b2c3d4'), '67fcd33b'),
+                         ['its cmdline.txt points at another disk', 'its fstab points at another disk'])
+
+    def test_cannot_tell(self):
+        self.assertIsNone(helper.boot_check('root=/dev/sda2', '/dev/sda2 / ext4 0 1', '67fcd33b'))
+        self.assertIsNone(helper.boot_check('root=PARTUUID=67fcd33b-02', '', None))
+
+    def test_fsck_codes(self):
+        self.assertEqual(helper.fsck_verdict(0), 'clean')
+        self.assertEqual(helper.fsck_verdict(1), 'corrected')
+        self.assertEqual(helper.fsck_verdict(2), 'corrected')
+        self.assertEqual(helper.fsck_verdict(4), 'errors')
+        self.assertEqual(helper.fsck_verdict(12), 'errors')
+        self.assertEqual(helper.fsck_verdict(8), 'not checked')
+        self.assertEqual(helper.fsck_verdict(-9), 'not checked')
+
+
+TOKEN = '123456789:' + 'A' * 35
+AC = {'enabled': True, 'configuration': {
+    'notifiers': [{'name': 'Alertas Telegram', 'type': 'telegram', 'enabled': True, 'minSeverity': 'normal',
+                   'botToken': TOKEN, 'chatId': '42'},
+                  {'name': 'Off', 'type': 'telegram', 'enabled': False},
+                  {'name': 'Mail', 'type': 'email', 'enabled': True}],
+    'defaults': {'enabled': True, 'minSeverity': 'warn', 'notifiers': ['Alertas Telegram']}}}
+
+
+class Telegram(unittest.TestCase):
+    def test_own_bot_needs_token_and_chat(self):
+        with self.assertRaises(helper.Refused):
+            helper.check_telegram({'source': 'own', 'botToken': TOKEN}, helper.DEFAULT_TELEGRAM)
+        out = helper.check_telegram({'source': 'own', 'botToken': TOKEN, 'chatId': '-100123'},
+                                    helper.DEFAULT_TELEGRAM)
+        self.assertEqual((out['source'], out['chatId']), ('own', '-100123'))
+
+    def test_an_empty_token_keeps_the_stored_one(self):
+        current = dict(helper.DEFAULT_TELEGRAM, source='own', botToken=TOKEN, chatId='42')
+        out = helper.check_telegram({'botToken': '', 'monthly': False}, current)
+        self.assertEqual(out['botToken'], TOKEN)
+        self.assertFalse(out['monthly'])
+
+    def test_bad_values(self):
+        for bad in ({'source': 'mail'}, {'botToken': 'abc'}, {'chatId': 'x y'}, {'eachCopy': 'yes'},
+                    {'notifier': 3}):
+            with self.assertRaises(helper.Refused, msg=bad):
+                helper.check_telegram(bad, helper.DEFAULT_TELEGRAM)
+        with self.assertRaises(helper.Refused):
+            helper.check_telegram([], helper.DEFAULT_TELEGRAM)
+
+    def test_alert_center_notifiers(self):
+        self.assertEqual([n['name'] for n in helper.alert_center_notifiers(AC)], ['Alertas Telegram'])
+        self.assertEqual(helper.alert_center_notifiers(None), [])
+
+    def test_alert_center_passes_warnings_on(self):
+        self.assertEqual(helper.alert_center_forwards(AC), ['Alertas Telegram'])
+        self.assertEqual(helper.alert_center_forwards(AC, 'alert'), [])
+        self.assertEqual(helper.alert_center_forwards(dict(AC, enabled=False)), [])
+        quiet = {'enabled': True, 'configuration': dict(AC['configuration'], defaults={'enabled': False})}
+        self.assertEqual(helper.alert_center_forwards(quiet), [])
+
+    def test_segment(self):
+        self.assertEqual(helper.alert_center_segment('Telegram1'), 'Telegram1')
+        seg = helper.alert_center_segment('Alertas Telegram')
+        self.assertTrue(seg.startswith('AlertasTelegram'))
+        self.assertEqual(len(seg), len('AlertasTelegram') + 8)
+
+    def test_public_view_has_no_token(self):
+        settings = dict(helper.DEFAULT_TELEGRAM, source='own', botToken=TOKEN, chatId='42')
+        view = helper.telegram_public(settings, AC)
+        self.assertNotIn(TOKEN, repr(view))
+        self.assertTrue(view['tokenSet'])
+        self.assertEqual(view['alertCenter']['notifiers'], ['Alertas Telegram'])
+
+
+class Messages(unittest.TestCase):
+    def test_copy_message(self):
+        entry = {'kind': 'clone', 'startedAt': '2026-12-17T04:30:00+00:00', 'endedAt': '2026-12-17T04:38:20+00:00',
+                 'result': 'ok'}
+        disk = {'name': 'Disk 1', 'model': 'Tech', 'size': 256060514304}
+        state = {'cloneSize': 250000000000, 'cloneFree': 173000000000, 'fsck': 'clean', 'bootOk': True}
+        text = helper.copy_message('openplotter', entry, disk, state, helper.smart_summary(NVME), 'Sun 2026-12-20')
+        self.assertIn('✅ Backup done on openplotter', text)
+        self.assertIn('Disk 1 (Tech, 256 GB)', text)
+        self.assertIn('Took 8 min 20 s, copying only what changed', text)
+        self.assertIn('The copy takes 77 GB, 173 GB still free on the disk', text)
+        self.assertIn('Check: file system clean, it will start', text)
+        self.assertIn('Next backup: Sun 2026-12-20', text)
+
+    def test_problem_message(self):
+        entry = {'result': 'failed', 'reason': 'rpi-clone exited with 1', 'disk': {'name': 'Disk 2'}}
+        now = helper.datetime(2026, 12, 17, tzinfo=helper.timezone.utc)
+        text = helper.problem_message('openplotter', entry, '2026-12-10T04:40:00+00:00', now)
+        self.assertEqual(text, '❌ Backup failed on openplotter\nDisk 2: rpi-clone exited with 1\n'
+                               'Newest good copy: 6 days ago')
+
+    def test_monthly_message(self):
+        config = {'disks': [{'id': 'serial:AAA', 'name': 'Disk 1', 'model': 'Tech', 'size': 256060514304},
+                            {'id': 'serial:BBB', 'name': 'Disk 2'}]}
+        state = {'serial:AAA': {'lastOk': '2026-12-13T04:40:00+00:00', 'cloneFree': 173000000000}}
+        ledger = [{'id': 'serial:OLD', 'names': ['Old disk'], 'model': 'Kingston', 'serial': 'K1',
+                   'lastCopy': '2026-03-01T04:00:00+00:00', 'active': False}]
+        now = helper.datetime(2026, 12, 17, tzinfo=helper.timezone.utc)
+        text = helper.monthly_message('openplotter', config, state, ledger, {'system': helper.smart_summary(NVME)},
+                                      None, now)
+        self.assertIn('• Disk 1 (Tech, 256 GB): newest good copy 3 days ago, 173 GB free', text)
+        self.assertIn('• Disk 2 (disk, ?): newest good copy never ⚠️', text)
+        self.assertIn('• Old disk (Kingston, serial K1): last copy 2026-03-01', text)
+        self.assertIn("This computer's disk: healthy, 3% worn, 41 °C", text)

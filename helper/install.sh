@@ -21,7 +21,8 @@ if ! command -v rpi-clone >/dev/null && [ ! -x /usr/local/sbin/rpi-clone ]; then
 fi
 
 install -m 0755 -o root -g root "$here/signalk-disk-clone-helper" /usr/local/sbin/signalk-disk-clone-helper
-for unit in signalk-disk-clone.service signalk-disk-clone.timer signalk-disk-clone-recover.service; do
+for unit in signalk-disk-clone.service signalk-disk-clone.timer signalk-disk-clone-recover.service \
+            signalk-disk-clone-report.service signalk-disk-clone-report.timer; do
   install -m 0644 -o root -g root "$here/$unit" "/etc/systemd/system/$unit"
 done
 install -d -m 0755 /etc/signalk-disk-clone /var/lib/signalk-disk-clone
@@ -34,11 +35,22 @@ if [ ! -f /etc/signalk-disk-clone/config.json ]; then
   "stopDocker": true,
   "checkAutopilot": true,
   "signalkPort": 3000,
-  "schedule": { "enabled": true, "days": ["Sun"], "time": "04:30" }
+  "schedule": { "enabled": true, "days": ["Sun"], "time": "04:30" },
+  "signalkConfigDir": "$home/.signalk"
 }
 JSON
   chmod 0644 /etc/signalk-disk-clone/config.json
 fi
+
+# Older setups: remember where Signal K keeps its settings (to find Alert Center).
+python3 - "$home/.signalk" <<'PY'
+import json, sys
+p = '/etc/signalk-disk-clone/config.json'
+c = json.load(open(p))
+if not c.get('signalkConfigDir'):
+    c['signalkConfigDir'] = sys.argv[1]
+    json.dump(c, open(p, 'w'), indent=2)
+PY
 
 rule="/etc/sudoers.d/signalk-disk-clone"
 echo "$user ALL=(root) NOPASSWD: /usr/local/sbin/signalk-disk-clone-helper" > "$rule.new"
@@ -48,6 +60,11 @@ mv "$rule.new" "$rule"
 
 systemctl daemon-reload
 systemctl enable signalk-disk-clone-recover.service >/dev/null
+systemctl enable --now signalk-disk-clone-report.timer >/dev/null
+# Fills in the record of disks and the Telegram status for the page.
+/usr/local/sbin/signalk-disk-clone-helper recover >/dev/null
 # Writes the schedule from the configuration and turns the timer on or off.
 /usr/local/sbin/signalk-disk-clone-helper set "$(python3 -c 'import json; print(json.dumps({"schedule": json.load(open("/etc/signalk-disk-clone/config.json"))["schedule"]}))')"
+command -v smartctl >/dev/null || [ -x /usr/sbin/smartctl ] || \
+  echo "Optional: sudo apt install smartmontools, to see the health (SMART) of the disks."
 echo "signalk-disk-clone is set up. Open Disk Clone in Signal K to add a backup disk."

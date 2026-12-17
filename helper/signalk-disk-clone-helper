@@ -5,11 +5,13 @@
 #
 # Copyright 2026 Aitonos. AGPL-3.0-or-later.
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -19,7 +21,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 # Raised whenever the plugin needs a newer helper; the page then asks to run install.sh again.
-HELPER_VERSION = 2
+HELPER_VERSION = 3
 
 CONFIG_DIR = '/etc/signalk-disk-clone'
 CONFIG_FILE = os.path.join(CONFIG_DIR, 'config.json')
@@ -30,6 +32,10 @@ DISKS_FILE = os.path.join(STATE_DIR, 'disks.json')
 LOG_FILE = os.path.join(STATE_DIR, 'last.log')
 REQUEST_FILE = os.path.join(STATE_DIR, 'request.json')
 LOCK_FILE = os.path.join(STATE_DIR, 'lock')
+LEDGER_FILE = os.path.join(STATE_DIR, 'ledger.jsonl')
+SMART_FILE = os.path.join(STATE_DIR, 'smart.json')
+TELEGRAM_FILE = os.path.join(CONFIG_DIR, 'telegram.json')      # root only: holds the bot token
+TELEGRAM_PUBLIC = os.path.join(STATE_DIR, 'telegram.json')     # the same, without the token
 MOUNT_POINT = '/mnt/signalk-disk-clone'
 SERVICE = 'signalk-disk-clone.service'
 TIMER = 'signalk-disk-clone.timer'
@@ -47,7 +53,12 @@ DEFAULT_CONFIG = {
     'checkAutopilot': True,
     'signalkPort': 3000,
     'schedule': {'enabled': True, 'days': ['Sun'], 'time': '04:30'},
+    'signalkConfigDir': '',
 }
+
+DEFAULT_TELEGRAM = {'source': 'off', 'notifier': '', 'botToken': '', 'chatId': '',
+                    'eachCopy': True, 'monthly': True}
+SEVERITIES = ['nominal', 'normal', 'alert', 'warn', 'alarm', 'emergency']
 
 
 class Refused(Exception):
@@ -235,6 +246,310 @@ def partition_for(children, number, numbering=partition_number):
     return None
 
 
+def human_size(b):
+    if b is None:
+        return '?'
+    for unit in ('B', 'KB', 'MB', 'GB', 'TB'):
+        if b < 1000 or unit == 'TB':
+            return f'{b:.0f} {unit}' if unit in ('B', 'KB') or b >= 10 else f'{b:.1f} {unit}'
+        b /= 1000
+    return '?'
+
+
+def human_duration(seconds):
+    seconds = max(0, int(seconds))
+    h, rest = divmod(seconds, 3600)
+    m, s = divmod(rest, 60)
+    return f'{h} h {m} min' if h else f'{m} min {s} s' if m else f'{s} s'
+
+
+def parse_iso(text):
+    try:
+        return datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def days_ago(text, now):
+    when = parse_iso(text)
+    if not when:
+        return None
+    return max(0, (now - when).days)
+
+
+def ago_text(days):
+    if days is None:
+        return 'never'
+    return 'today' if days == 0 else 'yesterday' if days == 1 else f'{days} days ago'
+
+
+# ---- the record of every disk this computer has copied to (append only)
+
+def ledger_disks(entries):
+    """One line per disk ever used, from the append-only record, oldest first."""
+    out = {}
+    for e in entries:
+        key = e.get('id')
+        if not key:
+            continue
+        d = out.setdefault(key, {'id': key, 'names': [], 'firstSeen': e.get('at'), 'lastCopy': None,
+                                 'copies': 0, 'active': True, 'removedAt': None})
+        for field in ('serial', 'model', 'size'):
+            if e.get(field):
+                d[field] = e[field]
+        if e.get('name') and e['name'] not in d['names']:
+            d['names'].append(e['name'])
+        event = e.get('event')
+        if event == 'copy':
+            d['lastCopy'] = e.get('at')
+            d['copies'] += 1
+        elif event == 'added':
+            d['active'], d['removedAt'] = True, None
+        elif event == 'removed':
+            d['active'], d['removedAt'] = False, e.get('at')
+    return list(out.values())
+
+
+# ---- SMART
+
+def smart_summary(data):
+    """The few SMART values that tell whether a disk is healthy, from `smartctl -j -a`."""
+    out = {'model': data.get('model_name'), 'serial': data.get('serial_number'),
+           'passed': (data.get('smart_status') or {}).get('passed'),
+           'temperature': (data.get('temperature') or {}).get('current'),
+           'powerOnHours': (data.get('power_on_time') or {}).get('hours')}
+    nvme = data.get('nvme_smart_health_information_log')
+    if nvme:
+        out.update(kind='nvme', percentUsed=nvme.get('percentage_used'), mediaErrors=nvme.get('media_errors'),
+                   availableSpare=nvme.get('available_spare'))
+    else:
+        table = ((data.get('ata_smart_attributes') or {}).get('table')) or []
+        raw = {a.get('id'): (a.get('raw') or {}).get('value') for a in table}
+        out.update(kind='ata' if table else None, reallocated=raw.get(5), pending=raw.get(197),
+                   uncorrectable=raw.get(198))
+    out['available'] = out['passed'] is not None or bool(nvme) or out.get('kind') == 'ata'
+    if not out['available']:
+        notes = [m.get('string') for m in (data.get('smartctl') or {}).get('messages') or [] if m.get('string')]
+        out['note'] = notes[0] if notes else 'this disk does not report SMART values'
+    out['problems'] = smart_problems(out)
+    return out
+
+
+def smart_problems(s):
+    problems = []
+    if s.get('passed') is False:
+        problems.append('the disk reports that it is failing')
+    if (s.get('percentUsed') or 0) >= 90:
+        problems.append(f"it has used {s['percentUsed']}% of its rated life")
+    if (s.get('mediaErrors') or 0) > 0:
+        problems.append(f"{s['mediaErrors']} media errors")
+    for key, label in (('reallocated', 'reallocated sectors'), ('pending', 'sectors waiting to be reallocated'),
+                       ('uncorrectable', 'uncorrectable sectors')):
+        if (s.get(key) or 0) > 0:
+            problems.append(f'{s[key]} {label}')
+    return problems
+
+
+def smart_line(s):
+    if not s:
+        return 'no SMART data'
+    if not s.get('available'):
+        return s.get('note') or 'no SMART data'
+    parts = ['problems: ' + ', '.join(s['problems'])] if s['problems'] else ['healthy']
+    if s.get('percentUsed') is not None:
+        parts.append(f"{s['percentUsed']}% worn")
+    if s.get('temperature') is not None:
+        parts.append(f"{s['temperature']} °C")
+    return ', '.join(parts)
+
+
+# ---- checking the copy
+
+def boot_check(cmdline, fstab, ptuuid):
+    """Problems that would stop the copy from starting on its own: its boot files must
+    point at its own partitions, not at this computer's. None when it cannot tell."""
+    if not ptuuid:
+        return None
+    problems = []
+    m = re.search(r'root=PARTUUID=([0-9A-Fa-f]+)-\d+', cmdline or '')
+    if m and m.group(1).lower() != ptuuid.lower():
+        problems.append('its cmdline.txt points at another disk')
+    refs = re.findall(r'PARTUUID=([0-9A-Fa-f]+)-\d+', fstab or '')
+    if any(r.lower() != ptuuid.lower() for r in refs):
+        problems.append('its fstab points at another disk')
+    if not m and not refs:
+        return None
+    return problems
+
+
+def fsck_verdict(code):
+    """e2fsck exit code: 0 clean, 1-3 fixed, 4 errors left, 8 and up it could not check."""
+    if code == 0:
+        return 'clean'
+    if code < 0:
+        return 'not checked'
+    if code & 4:
+        return 'errors'
+    if code & ~3:
+        return 'not checked'
+    return 'corrected'
+
+
+# ---- Telegram
+
+TOKEN_RE = re.compile(r'^\d{5,12}:[A-Za-z0-9_-]{30,60}$')
+CHAT_RE = re.compile(r'^(-?\d{1,20}|@[A-Za-z0-9_]{5,32})$')
+
+
+def check_telegram(data, current):
+    """Checked Telegram settings. An absent or empty token keeps the stored one."""
+    if not isinstance(data, dict):
+        raise Refused('Telegram settings must be an object')
+    out = dict(current)
+    if 'source' in data:
+        if data['source'] not in ('off', 'own', 'alert-center'):
+            raise Refused('source must be off, own or alert-center')
+        out['source'] = data['source']
+    if data.get('botToken'):
+        if not isinstance(data['botToken'], str) or not TOKEN_RE.match(data['botToken'].strip()):
+            raise Refused('That does not look like a Telegram bot token')
+        out['botToken'] = data['botToken'].strip()
+    if 'chatId' in data:
+        chat = str(data['chatId']).strip()
+        if chat and not CHAT_RE.match(chat):
+            raise Refused('That does not look like a Telegram chat id')
+        out['chatId'] = chat
+    if 'notifier' in data:
+        if not isinstance(data['notifier'], str) or len(data['notifier']) > 80:
+            raise Refused('notifier must be a name')
+        out['notifier'] = data['notifier']
+    for key in ('eachCopy', 'monthly'):
+        if key in data:
+            if not isinstance(data[key], bool):
+                raise Refused(f'{key} must be true or false')
+            out[key] = data[key]
+    if out['source'] == 'own' and not (out['botToken'] and out['chatId']):
+        raise Refused('Your own Telegram bot needs both a token and a chat id')
+    return out
+
+
+def alert_center_notifiers(ac):
+    """The enabled Telegram notifiers of Alert Center, from its plugin settings."""
+    conf = (ac or {}).get('configuration') or {}
+    return [n for n in conf.get('notifiers') or []
+            if isinstance(n, dict) and n.get('type') == 'telegram' and n.get('enabled') is not False
+            and isinstance(n.get('name'), str)]
+
+
+def alert_center_forwards(ac, severity='warn'):
+    """Names of Alert Center Telegram notifiers that pass on a Signal K warning by
+    default, so our own message for it would arrive twice."""
+    if not ac or ac.get('enabled') is not True:
+        return []
+    conf = ac.get('configuration') or {}
+    defaults = conf.get('defaults') or {}
+    if defaults.get('enabled') is False:
+        return []
+    level = SEVERITIES.index(severity)
+    default_min = defaults.get('minSeverity') if defaults.get('minSeverity') in SEVERITIES else 'warn'
+    if level < SEVERITIES.index(default_min):
+        return []
+    names = defaults.get('notifiers') or []
+    out = []
+    for n in alert_center_notifiers(ac):
+        own_min = n.get('minSeverity') if n.get('minSeverity') in SEVERITIES else 'normal'
+        if n['name'] in names and level >= SEVERITIES.index(own_min):
+            out.append(n['name'])
+    return out
+
+
+def alert_center_segment(name):
+    """How Alert Center names a notifier in its health path (servicePathSegment)."""
+    if re.match(r'^[A-Za-z][A-Za-z0-9]*$', name):
+        return name
+    import unicodedata
+    readable = re.sub(r'[^A-Za-z0-9]+', '', unicodedata.normalize('NFKD', name))[:24]
+    return (readable or 'service') + hashlib.sha256(name.encode('utf-8')).hexdigest()[:8]
+
+
+def telegram_public(settings, ac):
+    return {'source': settings['source'], 'notifier': settings['notifier'], 'chatId': settings['chatId'],
+            'tokenSet': bool(settings['botToken']), 'eachCopy': settings['eachCopy'],
+            'monthly': settings['monthly'],
+            'alertCenter': {'notifiers': [n['name'] for n in alert_center_notifiers(ac)],
+                            'forwardsWarnings': alert_center_forwards(ac)}}
+
+
+# ---- messages
+
+def copy_message(host, entry, disk, disk_state, smart_system, next_run):
+    took = (parse_iso(entry.get('endedAt')) - parse_iso(entry.get('startedAt'))).total_seconds() \
+        if parse_iso(entry.get('endedAt')) and parse_iso(entry.get('startedAt')) else 0
+    name = (disk or {}).get('name') or 'backup disk'
+    lines = [f'✅ Backup done on {host}', f"{name} ({(disk or {}).get('model') or 'disk'}, "
+             f"{human_size((disk or {}).get('size'))})",
+             f'Took {human_duration(took)}' + ('' if entry.get('kind') == 'prepare'
+                                                else ', copying only what changed since the last copy')]
+    if disk_state.get('cloneSize'):
+        used = disk_state['cloneSize'] - disk_state.get('cloneFree', 0)
+        lines.append(f"The copy takes {human_size(used)}, {human_size(disk_state.get('cloneFree'))} still free on the disk")
+    checks = []
+    if disk_state.get('fsck'):
+        checks.append(f"file system {disk_state['fsck']}")
+    if disk_state.get('bootOk') is True:
+        checks.append('it will start')
+    if checks:
+        lines.append('Check: ' + ', '.join(checks))
+    if smart_system:
+        lines.append(f"This computer's disk: {smart_line(smart_system)}")
+    if next_run:
+        lines.append(f'Next backup: {next_run}')
+    return '\n'.join(lines)
+
+
+def problem_message(host, entry, last_ok, now):
+    icon, word = ('❌', 'failed') if entry.get('result') == 'failed' else ('⏸', 'skipped')
+    name = ((entry.get('disk') or {}).get('name')) or 'backup disk'
+    return '\n'.join([f'{icon} Backup {word} on {host}', f'{name}: {entry.get("reason") or "unknown reason"}',
+                      f'Newest good copy: {ago_text(days_ago(last_ok, now))}'])
+
+
+def monthly_message(host, config, disk_state, ledger, smart, next_run, now):
+    lines = [f'🗂 Monthly backup report for {host}', '']
+    active = config.get('disks') or []
+    if active:
+        lines.append('Backup disks:')
+        for d in active:
+            st = disk_state.get(d['id']) or {}
+            age = days_ago(st.get('lastOk'), now)
+            line = f"• {d.get('name')} ({d.get('model') or 'disk'}, {human_size(d.get('size'))}): " \
+                   f"newest good copy {ago_text(age)}"
+            if st.get('cloneFree') is not None:
+                line += f", {human_size(st['cloneFree'])} free"
+            if age is None or age > 30:
+                line += ' ⚠️'
+            lines.append(line)
+    else:
+        lines.append('No backup disk is set up.')
+    retired = [d for d in ledger if not d['active']]
+    if retired:
+        lines += ['', 'Disks no longer used, which may still hold an older copy:']
+        for d in retired:
+            names = ' / '.join(d['names']) or 'disk'
+            lines.append(f"• {names} ({d.get('model') or 'disk'}, serial {d.get('serial') or '?'}): "
+                         f"last copy {(d.get('lastCopy') or 'never')[:10]}")
+    system = (smart or {}).get('system')
+    if system:
+        lines += ['', f"This computer's disk: {smart_line(system)}"]
+    for d in active:
+        s = ((smart or {}).get('disks') or {}).get(d['id'])
+        if s and s.get('problems'):
+            lines.append(f"{d.get('name')}: {smart_line(s)}")
+    if next_run:
+        lines += ['', f'Next backup: {next_run}']
+    return '\n'.join(lines)
+
+
 # ---------------------------------------------------------------- the machine
 
 def lsblk():
@@ -270,6 +585,7 @@ class Job:
         self.save()
         self.log = open(LOG_FILE, 'w', encoding='utf-8')
         os.chmod(LOG_FILE, 0o644)
+        self.check_extra = None
 
     def save(self):
         write_json(STATUS_FILE, self.status)
@@ -320,8 +636,12 @@ class Job:
             run_cmd(['docker', 'stop'] + containers, check=False, timeout=300)
 
     def start_services(self):
-        restart_stopped(self.say)
+        back = restart_stopped(self.say)
         self.status = read_json(STATUS_FILE, self.status)
+        if not back:
+            telegram_send(f'🚨 Signal K did not start again after the backup on {socket.gethostname()}. '
+                          'Check the computer.', self.say)
+        return back
 
     def finish(self, result, reason, disk=None, extra=None):
         ended = now_iso()
@@ -336,29 +656,42 @@ class Job:
             state['lastResult'] = result
             if result == 'ok':
                 state['lastOk'] = ended
-                state.update(extra or {})
+            state.update(extra or {})
             disks[disk['id']] = state
             write_json(DISKS_FILE, disks)
+            if result == 'ok':
+                config = load_config()
+                ledger_append('copy', {**disk_entry(config, disk['id']), **disk}, startedAt=self.status['startedAt'])
         self.status.update({'state': 'idle', 'phase': result, 'phaseAt': ended, 'detail': reason or ''})
         self.save()
         self.say(f'== {result}' + (f': {reason}' if reason else ''))
+        try:
+            notify_job(entry, load_config())
+        except Exception as e:  # noqa: BLE001 - a message must never break the record
+            self.say(f'Telegram: {e}')
         self.log.close()
 
 
 def restart_stopped(say=lambda line: None):
-    """Starts whatever a clone stopped and has not started yet. Safe to call any time."""
+    """Starts whatever a clone stopped and has not started yet. Safe to call any time.
+    Returns False when Signal K was started but does not answer, else True."""
     status = read_json(STATUS_FILE, {})
     stopped = status.get('stopped') or {}
+    signalk_back = True
     if stopped.get('signalk'):
         say('starting Signal K')
         run_cmd(['systemctl', 'start'] + SIGNALK_UNITS, check=False)
         port = int(stopped.get('port') or 3000)
-        for _ in range(90):  # the containers may need Signal K, so give it a moment
+        signalk_back = False
+        for _ in range(180):  # the containers may need Signal K, so give it time
             try:
                 urllib.request.urlopen(f'http://127.0.0.1:{port}/signalk', timeout=2).close()
+                signalk_back = True
                 break
             except Exception:
                 time.sleep(1)
+        if not signalk_back:
+            say('Signal K does not answer after starting it')
     containers = [n for n in stopped.get('containers') or [] if re.match(r'^[A-Za-z0-9_.\-]+$', n)]
     if containers:
         say('starting ' + ', '.join(containers))
@@ -366,6 +699,7 @@ def restart_stopped(say=lambda line: None):
     if stopped:
         status['stopped'] = {}
         write_json(STATUS_FILE, status)
+    return signalk_back
 
 
 def fetch_from(port):
@@ -384,24 +718,251 @@ def fetch_from(port):
     return fetch
 
 
+def read_text(path):
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            return f.read()
+    except OSError:
+        return ''
+
+
 def after_clone(job, device, layout):
-    """Makes sure the clone has its /boot/firmware mount point, and measures it."""
+    """Checks the copy: gives it its /boot/firmware mount point, measures it, checks that
+    its boot files point at itself, and runs fsck on its partitions. Raises when the
+    copy might not start."""
     extra = {}
-    target = partition_for(device.get('children'), layout['root'])
-    if not target:
+    root = partition_for(device.get('children'), layout['root'])
+    boot = partition_for(device.get('children'), layout['boot']) if layout['boot'] else None
+    if not root:
         return extra
     os.makedirs(MOUNT_POINT, exist_ok=True)
-    if run_cmd(['mount', target, MOUNT_POINT], check=False).returncode != 0:
-        job.say(f'could not mount {target} to check it')
-        return extra
+    fstab = cmdline = ''
+    if run_cmd(['mount', root, MOUNT_POINT], check=False).returncode == 0:
+        try:
+            if layout['boot']:
+                os.makedirs(os.path.join(MOUNT_POINT, 'boot/firmware'), exist_ok=True)
+            st = os.statvfs(MOUNT_POINT)
+            extra = {'cloneSize': st.f_blocks * st.f_frsize, 'cloneFree': st.f_bavail * st.f_frsize}
+            fstab = read_text(os.path.join(MOUNT_POINT, 'etc/fstab'))
+        finally:
+            run_cmd(['umount', MOUNT_POINT], check=False)
+    else:
+        job.say(f'could not mount {root} to check it')
+    if boot and run_cmd(['mount', '-o', 'ro', boot, MOUNT_POINT], check=False).returncode == 0:
+        try:
+            cmdline = read_text(os.path.join(MOUNT_POINT, 'cmdline.txt'))
+        finally:
+            run_cmd(['umount', MOUNT_POINT], check=False)
+    problems = boot_check(cmdline, fstab, device.get('ptuuid'))
+    extra['bootOk'] = None if problems is None else not problems
+
+    job.status['detail'] = "checking the copy's file system"
+    job.save()
     try:
-        if layout['boot']:
-            os.makedirs(os.path.join(MOUNT_POINT, 'boot/firmware'), exist_ok=True)
-        st = os.statvfs(MOUNT_POINT)
-        extra = {'cloneSize': st.f_blocks * st.f_frsize, 'cloneFree': st.f_bavail * st.f_frsize}
-    finally:
-        run_cmd(['umount', MOUNT_POINT], check=False)
+        code = run_cmd(['e2fsck', '-f', '-p', root], check=False, timeout=3600)
+        job.say(f'e2fsck {root}: exit {code.returncode} {(code.stdout + code.stderr).strip()[-300:]}')
+        extra['fsck'] = fsck_verdict(code.returncode)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        job.say(f'e2fsck {root}: {e}')
+        extra['fsck'] = 'not checked'
+    if boot and shutil.which('fsck.vfat'):
+        # Only looks (-n). A copy of a live boot partition often differs a little from
+        # its backup boot sector; that is reported, not counted as a failure.
+        code = run_cmd(['fsck.vfat', '-n', boot], check=False, timeout=600)
+        job.say(f'fsck.vfat {boot}: exit {code.returncode} {(code.stdout + code.stderr).strip()[-300:]}')
+        extra['bootFsck'] = 'clean' if code.returncode == 0 else 'remarks'
+    extra['checkedAt'] = now_iso()
+    trouble = (problems or []) + (["its file system has errors that fsck could not fix"]
+                                  if extra['fsck'] == 'errors' else [])
+    if trouble:
+        job.check_extra = extra
+        raise RuntimeError('the copy was made, but it might not start: ' + '; '.join(trouble))
     return extra
+
+
+# ---- the record, SMART and Telegram, with the machine
+
+def read_ledger():
+    entries = []
+    for line in read_text(LEDGER_FILE).splitlines():
+        try:
+            entries.append(json.loads(line))
+        except ValueError:
+            pass
+    return entries
+
+
+def ledger_append(event, disk, **more):
+    """Adds a line to the record of disks. The file is append only (chattr +a): lines
+    are never changed or removed, also not by this helper."""
+    entry = {'at': now_iso(), 'event': event}
+    for key in ('id', 'name', 'serial', 'model', 'size'):
+        if disk.get(key):
+            entry[key] = disk[key]
+    entry.update(more)
+    new = not os.path.exists(LEDGER_FILE)
+    with open(LEDGER_FILE, 'a', encoding='utf-8') as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + '\n')
+    if new:
+        os.chmod(LEDGER_FILE, 0o644)
+        run_cmd(['chattr', '+a', LEDGER_FILE], check=False)
+
+
+def ensure_ledger(config):
+    """Backup disks set up before the record existed get an entry too."""
+    known = {e.get('id') for e in read_ledger()}
+    for d in config.get('disks') or []:
+        if d['id'] not in known:
+            ledger_append('added', d, note='already a backup disk when this record started')
+
+
+def disk_entry(config, disk_id_value):
+    return next((d for d in config.get('disks') or [] if d['id'] == disk_id_value), {})
+
+
+def smartctl(path):
+    if not shutil.which('smartctl'):
+        return {'available': False, 'note': 'smartmontools is not installed', 'problems': []}
+    def read(extra):
+        r = run_cmd(['smartctl', '-j', '-a'] + extra + [path], check=False, timeout=60)
+        try:
+            return json.loads(r.stdout)
+        except ValueError:
+            return {}
+    data = read([])
+    summary = smart_summary(data)
+    if not summary['available'] and path.startswith('/dev/sd'):
+        summary = smart_summary(read(['-d', 'sat']))  # many USB bridges pass SAT commands
+    return summary
+
+
+def collect_smart(config=None):
+    config = config or load_config()
+    layout = boot_layout()
+    result = {'at': now_iso(), 'system': None, 'disks': {}}
+    for d in lsblk():
+        if d.get('type') != 'disk' or re.match(r'^(loop|ram|zram)', d.get('name') or ''):
+            continue
+        summary = smartctl(d['path'])
+        summary['path'] = d['path']
+        if d.get('name') == layout['disk']:
+            result['system'] = summary
+        elif disk_id(d):
+            result['disks'][disk_id(d)] = summary
+    write_json(SMART_FILE, result)
+    return result
+
+
+def signalk_dir(config):
+    return config.get('signalkConfigDir') or ''
+
+
+def read_alert_center(config):
+    base = signalk_dir(config)
+    if not base or not os.path.exists(os.path.join(base, 'node_modules', 'signalk-alert-center')):
+        return None
+    return read_json(os.path.join(base, 'plugin-config-data', 'signalk-alert-center.json'), None)
+
+
+def load_telegram():
+    settings = dict(DEFAULT_TELEGRAM)
+    settings.update(read_json(TELEGRAM_FILE, {}))
+    return settings
+
+
+def save_telegram(settings, config=None):
+    write_json(TELEGRAM_FILE, settings, 0o600)
+    write_json(TELEGRAM_PUBLIC, telegram_public(settings, read_alert_center(config or load_config())))
+
+
+def telegram_credentials(settings, config):
+    if settings['source'] == 'own':
+        return settings['botToken'], settings['chatId']
+    if settings['source'] == 'alert-center':
+        notifiers = alert_center_notifiers(read_alert_center(config))
+        chosen = next((n for n in notifiers if n['name'] == settings['notifier']), None) or \
+            (notifiers[0] if notifiers else None)
+        if chosen:
+            return chosen.get('botToken'), chosen.get('chatId')
+    return None, None
+
+
+def telegram_send(text, say=print, settings=None, config=None):
+    """Sends a plain text message. Returns None when sent, else why not."""
+    settings = settings or load_telegram()
+    config = config or load_config()
+    token, chat = telegram_credentials(settings, config)
+    if not token or not chat:
+        return 'Telegram is not set up'
+    body = json.dumps({'chat_id': chat, 'text': text[:4000], 'disable_web_page_preview': True}).encode()
+    request = urllib.request.Request(f'https://api.telegram.org/bot{token}/sendMessage', data=body,
+                                     headers={'Content-Type': 'application/json'})
+    why = None
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(request, timeout=15) as r:
+                if r.status == 200:
+                    say('Telegram message sent')
+                    return None
+                why = f'Telegram answered HTTP {r.status}'
+        except urllib.error.HTTPError as e:
+            try:
+                why = json.loads(e.read().decode()).get('description') or f'HTTP {e.code}'
+            except ValueError:
+                why = f'HTTP {e.code}'
+            break  # Telegram refused it: trying again will not help
+        except Exception as e:  # noqa: BLE001 - no network, DNS, timeout
+            why = f'cannot reach Telegram: {e}'
+        if attempt == 0:
+            time.sleep(5)
+    say(f'Telegram message not sent: {why}')
+    return why
+
+
+def alert_center_will_send(config):
+    """True when Alert Center is running and healthy and passes on Signal K warnings to
+    Telegram, so a failed copy reaches Telegram through it, from the plugin's warning."""
+    names = alert_center_forwards(read_alert_center(config))
+    if not names:
+        return False
+    fetch = fetch_from(config.get('signalkPort') or 3000)
+    for name in names:
+        path = ('/signalk/v1/api/vessels/self/notifications/plugins/signalkAlertCenter/services/'
+                + alert_center_segment(name))
+        try:
+            status, value = fetch(path)
+        except ConnectionRefusedError:
+            return False
+        if isinstance(value, dict) and isinstance(value.get('value'), dict):
+            value = value['value']
+        state = value.get('state') if isinstance(value, dict) else None
+        if status == 200 and state == 'normal':
+            return True
+    return False
+
+
+def next_run_text():
+    text = run_cmd(['systemctl', 'show', TIMER, '-p', 'NextElapseUSecRealtime', '--value'], check=False).stdout.strip()
+    return text if text and text != 'n/a' else None
+
+
+def notify_job(entry, config):
+    """The Telegram message after a copy, if wanted."""
+    settings = load_telegram()
+    if settings['source'] == 'off' or not settings['eachCopy']:
+        return
+    host = socket.gethostname()
+    disks = read_json(DISKS_FILE, {})
+    disk = entry.get('disk') or {}
+    if entry['result'] == 'ok':
+        smart = read_json(SMART_FILE, {})
+        text = copy_message(host, entry, disk, disks.get(disk.get('id'), {}), smart.get('system'), next_run_text())
+    else:
+        if entry['result'] == 'failed' and alert_center_will_send(config):
+            return  # the plugin's warning reaches Telegram through Alert Center
+        newest = max([st.get('lastOk') or '' for st in disks.values()] or [''])
+        text = problem_message(host, entry, newest or None, datetime.now(timezone.utc))
+    telegram_send(text, settings=settings, config=config)
 
 
 def run_job():
@@ -428,6 +989,7 @@ def run_job():
 
     try:
         config = load_config()
+        ensure_ledger(config)
         layout = boot_layout()
         devices = [d for d in lsblk() if d.get('type') == 'disk' and d.get('name') != layout['disk']]
         by_id = {disk_id(d): d for d in devices if disk_id(d)}
@@ -474,6 +1036,7 @@ def run_job():
             entry['name'] = next_name(config['disks'])
             config['disks'] = [d for d in config['disks'] if d['id'] != entry['id']] + [entry]
             write_json(CONFIG_FILE, config)
+            ledger_append('added', entry)
             disk = {'id': entry['id'], 'name': entry['name'], 'model': entry['model'], 'size': entry['size']}
             job.status['disk'] = disk
             device = fresh
@@ -488,6 +1051,10 @@ def run_job():
             job.start_services()
         job.phase('finishing')
         extra = after_clone(job, next((d for d in lsblk() if d.get('path') == device['path']), device), layout)
+        try:
+            collect_smart(config)
+        except Exception as e:  # noqa: BLE001 - SMART is extra information
+            job.say(f'SMART: {e}')
         job.finish('ok', None, disk, extra)
         return 0
     except Refused as e:
@@ -499,7 +1066,7 @@ def run_job():
         raise
     except Exception as e:  # noqa: BLE001 - every failure is reported in the status
         job.start_services()
-        job.finish('failed', str(e), disk)
+        job.finish('failed', str(e), disk, job.check_extra)
         return 1
 
 
@@ -549,8 +1116,11 @@ def cmd_forget(args):
         raise Refused('usage: forget <disk id>')
     wanted = check_id(args[0])
     config = load_config()
+    gone = disk_entry(config, wanted)
     config['disks'] = [d for d in config['disks'] if d['id'] != wanted]
     write_json(CONFIG_FILE, config)
+    if gone:
+        ledger_append('removed', gone)
 
 
 def cmd_rename(args):
@@ -565,6 +1135,7 @@ def cmd_rename(args):
         raise Refused('another backup disk already has that name')
     disk['name'] = name
     write_json(CONFIG_FILE, config)
+    ledger_append('renamed', disk)
 
 
 def apply_schedule(schedule):
@@ -612,6 +1183,44 @@ def cmd_recover(_args):
         write_json(STATUS_FILE, status)
 
 
+def cmd_smart(_args):
+    collect_smart()
+
+
+def cmd_telegram_set(args):
+    if len(args) != 1:
+        raise Refused('usage: telegram-set <json>')
+    try:
+        data = json.loads(args[0])
+    except ValueError:
+        raise Refused('settings are not JSON') from None
+    save_telegram(check_telegram(data, load_telegram()))
+
+
+def cmd_telegram_test(_args):
+    why = telegram_send(f'👋 Test message from Disk Clone on {socket.gethostname()}. '
+                        'Backup reports will arrive here.')
+    if why:
+        raise Refused(why)
+
+
+def cmd_report(_args):
+    """The monthly report, started by signalk-disk-clone-report.timer."""
+    settings = load_telegram()
+    config = load_config()
+    try:
+        smart = collect_smart(config)
+    except Exception:  # noqa: BLE001
+        smart = read_json(SMART_FILE, {})
+    if settings['source'] == 'off' or not settings['monthly']:
+        return
+    text = monthly_message(socket.gethostname(), config, read_json(DISKS_FILE, {}), ledger_disks(read_ledger()),
+                           smart, next_run_text(), datetime.now(timezone.utc))
+    why = telegram_send(text, settings=settings, config=config)
+    if why:
+        raise Refused(why)
+
+
 def cmd_version(_args):
     print(HELPER_VERSION)
 
@@ -623,6 +1232,7 @@ def cmd_run(_args):
 COMMANDS = {
     'run': cmd_run, 'recover': cmd_recover, 'start': cmd_start, 'prepare': cmd_prepare,
     'forget': cmd_forget, 'rename': cmd_rename, 'set': cmd_set, 'cancel': cmd_cancel, 'version': cmd_version,
+    'smart': cmd_smart, 'telegram-set': cmd_telegram_set, 'telegram-test': cmd_telegram_test, 'report': cmd_report,
 }
 
 
@@ -635,6 +1245,10 @@ def main(argv):
         return 2
     os.makedirs(STATE_DIR, exist_ok=True)
     try:
+        if argv[1] in ('recover', 'smart', 'report'):
+            config = load_config()
+            ensure_ledger(config)
+            save_telegram(load_telegram(), config)
         return COMMANDS[argv[1]](argv[2:]) or 0
     except Refused as e:
         print(str(e), file=sys.stderr)

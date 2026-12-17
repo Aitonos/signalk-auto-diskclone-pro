@@ -55,7 +55,7 @@ const routerFor = (plugin) => {
   plugin.registerWithRouter(router)
   return routes
 }
-const call = (handler, body) => new Promise((resolve) => {
+const call = (handler, body, headers = {}) => new Promise((resolve) => {
   const res = {
     code: 200,
     status (c) { this.code = c; return this },
@@ -63,10 +63,10 @@ const call = (handler, body) => new Promise((resolve) => {
     type () { return this },
     send (data) { resolve({ code: this.code, data }) }
   }
-  handler({ body }, res)
+  handler({ body, headers }, res)
 })
 
-const setup = () => {
+const setup = (options) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'disk-clone-'))
   const configFile = path.join(dir, 'config.json')
   fs.writeFileSync(configFile, JSON.stringify({ ...config, schedule: { enabled: true, days: ['Sun'], time: '04:30' } }))
@@ -86,7 +86,7 @@ const setup = () => {
     if (file === 'lsblk' && args[0] === '-n') return { code: 0, stdout: 'nvme0n1\n', stderr: '' }
     if (file === 'lsblk') return { code: 0, stdout: JSON.stringify(lsblk), stderr: '' }
     if (file === 'systemctl') return { code: 0, stdout: 'Sun 2026-12-27 04:30:00 CET\n', stderr: '' }
-    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '2\n', stderr: '' }
+    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '3\n', stderr: '' }
     if (file === 'sudo' && args[2] === 'set' && args[3].includes('"time":"4:30"')) return { code: 3, stdout: '', stderr: 'schedule.time must be HH:MM' }
     return { code: 0, stdout: '', stderr: '' }
   }
@@ -96,6 +96,7 @@ const setup = () => {
   const every = (fn) => { ticks.push(fn); return null }
   const plugin = makePlugin(app, { run, now: () => NOW, stateDir: dir, configFile, helper: __filename, every })
   plugin.ticks = ticks
+  if (options) plugin.start(options)
   return { plugin, calls, messages, dir, routes: routerFor(plugin) }
 }
 
@@ -138,5 +139,69 @@ test('a warning is published once, and again only when it changes', () => {
   assert.strictEqual(messages.length, 2)
   assert.strictEqual(messages[1].updates[0].values[0].value.state, 'warn')
   assert.deepStrictEqual(messages[1].updates[0].values[0].value.method, ['visual'])
+  plugin.stop()
+})
+
+test('the record of disks keeps every disk, also removed ones', () => {
+  const disks = makePlugin.ledgerDisks([
+    { at: '1', event: 'added', id: 'serial:AAA', name: 'Disk 1', model: 'Tech' },
+    { at: '2', event: 'copy', id: 'serial:AAA', name: 'Disk 1' },
+    { at: '3', event: 'renamed', id: 'serial:AAA', name: 'Boat disk' },
+    { at: '4', event: 'removed', id: 'serial:AAA', name: 'Boat disk' },
+    { at: '5', event: 'copy' }
+  ])
+  assert.deepStrictEqual(disks, [{ id: 'serial:AAA', names: ['Disk 1', 'Boat disk'], firstSeen: '1', lastCopy: '2', copies: 1, active: false, removedAt: '4', model: 'Tech' }])
+})
+
+test('SMART problems on any disk give a health warning', () => {
+  const smart = { system: { problems: [] }, disks: { 'serial:AAA': { problems: ['8 reallocated sectors'] } } }
+  assert.strictEqual(makePlugin.assessHealth({ smart, config }).state, 'warn')
+  assert.match(makePlugin.assessHealth({ smart, config }).message, /Disk 1: 8 reallocated sectors/)
+  assert.strictEqual(makePlugin.assessHealth({ smart: { system: { problems: [] }, disks: {} }, config }).state, 'normal')
+})
+
+test('the state shows the record, SMART and Telegram, and marks disks used before', async () => {
+  const { routes, dir } = setup()
+  fs.writeFileSync(path.join(dir, 'ledger.jsonl'), [
+    JSON.stringify({ at: '1', event: 'added', id: 'serial:CCC', name: 'Old disk' }),
+    JSON.stringify({ at: '2', event: 'removed', id: 'serial:CCC', name: 'Old disk' }),
+    'broken line'
+  ].join('\n') + '\n')
+  fs.writeFileSync(path.join(dir, 'smart.json'), JSON.stringify({ at: new Date(NOW).toISOString(), system: { problems: [] }, disks: {} }))
+  fs.writeFileSync(path.join(dir, 'telegram.json'), JSON.stringify({ source: 'off', tokenSet: false }))
+  const { data } = await call(routes['GET /state'])
+  assert.deepStrictEqual(data.ledger.map((d) => [d.id, d.active]), [['serial:CCC', false]])
+  assert.deepStrictEqual(data.disks.find((d) => d.name === 'sdb').usedBefore, ['Old disk'])
+  assert.strictEqual(data.health.state, 'normal')
+  assert.strictEqual(data.telegram.source, 'off')
+  assert.strictEqual(data.pinRequired, false)
+})
+
+test('only the Telegram settings the page may change are passed on', async () => {
+  const { routes, calls } = setup()
+  await call(routes['POST /telegram'], { source: 'own', chatId: '42', botToken: 'x', evil: 1 })
+  assert.deepStrictEqual(calls.at(-1).slice(0, 4), ['sudo', '-n', __filename, 'telegram-set'])
+  assert.deepStrictEqual(JSON.parse(calls.at(-1)[4]), { source: 'own', chatId: '42', botToken: 'x' })
+  await call(routes['POST /telegram-test'], {})
+  assert.deepStrictEqual(calls.at(-1), ['sudo', '-n', __filename, 'telegram-test'])
+})
+
+test('with a PIN, actions need it, looking does not, and wrong tries lock it for a while', async () => {
+  const { plugin, routes, calls } = setup({ maxDays: 14, pin: '4321' })
+  assert.strictEqual((await call(routes['GET /state'])).data.pinRequired, true)
+  const before = calls.length
+  const none = await call(routes['POST /clone'], {})
+  assert.strictEqual(none.code, 403)
+  assert.strictEqual(calls.length, before, 'nothing reached the helper')
+  assert.strictEqual((await call(routes['POST /clone'], {}, { 'x-disk-clone-pin': '4321' })).code, 200)
+  for (let i = 0; i < 5; i++) await call(routes['POST /clone'], {}, { 'x-disk-clone-pin': '0000' })
+  const locked = await call(routes['POST /clone'], {}, { 'x-disk-clone-pin': '4321' })
+  assert.strictEqual(locked.code, 429)
+  plugin.stop()
+})
+
+test('SMART is read when its reading is a day old', () => {
+  const { plugin, calls } = setup({ maxDays: 14 })
+  assert.ok(calls.some((c) => c[0] === 'sudo' && c[3] === 'smart'))
   plugin.stop()
 })

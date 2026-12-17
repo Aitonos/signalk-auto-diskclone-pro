@@ -1,0 +1,10 @@
+[Unit]
+Description=Scheduled clone of the boot disk (signalk-disk-clone)
+
+[Timer]
+# The schedule chosen in Signal K is written to signalk-disk-clone.timer.d/schedule.conf.
+OnCalendar=Sun *-*-* 04:30:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

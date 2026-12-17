@@ -1,0 +1,54 @@
+# Disk Clone
+
+A bootable copy of the computer that runs Signal K, made on a schedule to a USB disk. If the system disk or SD card dies at sea, swap in the backup disk and boot from it.
+
+Use one backup disk, or two that take turns: each clone goes to the disk with the older copy, so a clone that goes wrong never leaves you without a good one. If only one of the two is connected, it gets the clone.
+
+## What the page shows
+
+- **Now:** the last clone and the next one. While a clone runs, each step, how long it has taken and what it is copying.
+- **Backup disks:** each disk, whether it is connected and its last good clone. Other connected disks can be made backup disks from here.
+- **Space:** how much this computer uses, and the space used and free on each backup disk after its last clone.
+- **Schedule:** the days and the time, or off.
+- **Options:** folders to leave out (caches that rebuild themselves), whether to stop Docker containers for the second pass, and whether to skip the clone while an autopilot is engaged.
+- **History** of the last clones, and the **log** of the last one.
+
+A Signal K warning (`notifications.diskClone`) goes out when a clone fails, or when the newest good clone is older than you set (14 days by default). It goes out once, not over and over. To get it on your phone, use a plugin that forwards notifications.
+
+## How a clone runs
+
+1. Checks that a backup disk is connected and not mounted, and that no autopilot is engaged.
+2. Copies everything while Signal K keeps running.
+3. Stops Signal K (and the running Docker containers, if set) and makes a second, short pass, so databases are copied at rest. This usually takes a few minutes.
+4. Starts everything again and checks the clone.
+
+The clone is made by [rpi-clone](https://github.com/geerlingguy/rpi-clone). It copies only what changed since the last clone, so after the first one a clone is quick. The copy runs as a systemd service, not inside Signal K, so it carries on while Signal K is stopped. Anything it stopped is started again at the end, if the clone is stopped, and at the next boot after a power cut.
+
+## Setup
+
+1. Install **Disk Clone** from the Signal K App Store and restart Signal K.
+2. Install rpi-clone if you don't have it yet:
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/geerlingguy/rpi-clone/master/install | sudo bash
+   ```
+3. Run the setup once, as the user Signal K runs as. The page shows the exact command, usually:
+   ```sh
+   sudo bash ~/.signalk/node_modules/signalk-disk-clone/helper/install.sh
+   ```
+   It installs a helper in `/usr/local/sbin`, three systemd units and one sudo rule that lets Signal K run that helper and nothing else.
+4. Connect a USB disk at least as big as what the computer uses. Open **Disk Clone** and choose **Use as backup disk**. You type the disk's name to confirm, because everything on it is erased. The first clone is a full copy and can take an hour or more.
+
+Settings live in `/etc/signalk-disk-clone/config.json`, and history and logs in `/var/lib/signalk-disk-clone/`. `helper/uninstall.sh` removes the helper, the units and the sudo rule; the backup disks are not touched.
+
+## Requirements
+
+- A Raspberry Pi (or another Linux computer) that boots from an SD card, NVMe or USB disk, with Signal K installed as a systemd service (`signalk.service`), as OpenPlotter and the Signal K installer set it up.
+- python3, rpi-clone, and a logged-in Signal K administrator to use the page.
+
+## Test a backup disk
+
+Now and then, shut down, swap the backup disk in for the system disk (or boot from USB) and check it starts. A clone you have never booted is only a hope.
+
+## License
+
+AGPL-3.0-or-later. See LICENSE and NOTICE.

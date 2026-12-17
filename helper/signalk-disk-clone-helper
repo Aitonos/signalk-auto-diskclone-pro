@@ -1,0 +1,616 @@
+#!/usr/bin/env python3
+# signalk-disk-clone helper. Runs as root: through systemd for the clone itself,
+# and through one sudo rule for the few commands the Signal K plugin may ask for.
+# Every argument is checked here, because the caller is not trusted.
+#
+# Copyright 2026 Aitonos. AGPL-3.0-or-later.
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+# Raised whenever the plugin needs a newer helper; the page then asks to run install.sh again.
+HELPER_VERSION = 1
+
+CONFIG_DIR = '/etc/signalk-disk-clone'
+CONFIG_FILE = os.path.join(CONFIG_DIR, 'config.json')
+STATE_DIR = '/var/lib/signalk-disk-clone'
+STATUS_FILE = os.path.join(STATE_DIR, 'status.json')
+HISTORY_FILE = os.path.join(STATE_DIR, 'history.json')
+DISKS_FILE = os.path.join(STATE_DIR, 'disks.json')
+LOG_FILE = os.path.join(STATE_DIR, 'last.log')
+REQUEST_FILE = os.path.join(STATE_DIR, 'request.json')
+LOCK_FILE = os.path.join(STATE_DIR, 'lock')
+MOUNT_POINT = '/mnt/signalk-disk-clone'
+SERVICE = 'signalk-disk-clone.service'
+TIMER = 'signalk-disk-clone.timer'
+TIMER_DROPIN = '/etc/systemd/system/signalk-disk-clone.timer.d/schedule.conf'
+SIGNALK_UNITS = ['signalk.socket', 'signalk.service']
+
+MAX_DISKS = 2
+HISTORY_KEEP = 50
+DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+
+DEFAULT_CONFIG = {
+    'disks': [],
+    'excludes': [],
+    'stopDocker': True,
+    'checkAutopilot': True,
+    'signalkPort': 3000,
+    'schedule': {'enabled': True, 'days': ['Sun'], 'time': '04:30'},
+}
+
+
+class Refused(Exception):
+    """A request the helper will not carry out; the message says why."""
+
+
+# ---------------------------------------------------------------- small tools
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def read_json(path, default):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data, mode=0o644):
+    # Written aside and renamed, so a power cut never leaves half a file.
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix='.tmp-')
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=2)
+        f.write('\n')
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def load_config():
+    config = dict(DEFAULT_CONFIG)
+    config.update(read_json(CONFIG_FILE, {}))
+    return config
+
+
+def run_cmd(args, check=True, timeout=60):
+    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    if check and result.returncode != 0:
+        raise RuntimeError(f"{' '.join(args)} failed: {(result.stderr or result.stdout).strip()}")
+    return result
+
+
+# ---------------------------------------------------------------- validation (pure)
+
+def disk_id(device):
+    """The identity a backup disk keeps when it is prepared again: its serial number,
+    or its partition table id when the enclosure reports no serial."""
+    serial = (device.get('serial') or '').strip()
+    if serial:
+        return 'serial:' + serial
+    ptuuid = (device.get('ptuuid') or '').strip()
+    return 'ptuuid:' + ptuuid if ptuuid else None
+
+
+ID_RE = re.compile(r'^(serial|ptuuid):[A-Za-z0-9_.\-]{1,64}$')
+DEV_RE = re.compile(r'^/dev/[a-z][a-z0-9]{1,15}$')
+TIME_RE = re.compile(r'^([01][0-9]|2[0-3]):[0-5][0-9]$')
+EXCLUDE_RE = re.compile(r'^/[A-Za-z0-9_.\-/ ]{1,200}$')
+
+
+def check_id(value):
+    if not isinstance(value, str) or not ID_RE.match(value):
+        raise Refused('Not a disk id')
+    return value
+
+
+def check_dev(value):
+    if not isinstance(value, str) or not DEV_RE.match(value):
+        raise Refused('Not a disk device')
+    return value
+
+
+def check_settings(data):
+    """Returns the settings in `data` that may be changed from Signal K, checked."""
+    if not isinstance(data, dict):
+        raise Refused('Settings must be an object')
+    out = {}
+    if 'excludes' in data:
+        excludes = data['excludes']
+        if not isinstance(excludes, list) or len(excludes) > 30:
+            raise Refused('Excludes must be a list of at most 30 paths')
+        for path in excludes:
+            if not isinstance(path, str) or not EXCLUDE_RE.match(path) or '/../' in path + '/' \
+                    or path.rstrip('/') in ('', '/'):
+                raise Refused(f'Not an absolute path to leave out: {path!r}')
+        out['excludes'] = [p.rstrip('/') for p in excludes]
+    for key in ('stopDocker', 'checkAutopilot'):
+        if key in data:
+            if not isinstance(data[key], bool):
+                raise Refused(f'{key} must be true or false')
+            out[key] = data[key]
+    if 'signalkPort' in data:
+        port = data['signalkPort']
+        if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+            raise Refused('signalkPort must be a port number')
+        out['signalkPort'] = port
+    if 'schedule' in data:
+        s = data['schedule']
+        if not isinstance(s, dict):
+            raise Refused('schedule must be an object')
+        enabled = s.get('enabled')
+        days = s.get('days')
+        at = s.get('time')
+        if not isinstance(enabled, bool):
+            raise Refused('schedule.enabled must be true or false')
+        if not isinstance(days, list) or not days or any(d not in DAYS for d in days):
+            raise Refused('schedule.days must name days, as Mon … Sun')
+        if not isinstance(at, str) or not TIME_RE.match(at):
+            raise Refused('schedule.time must be HH:MM')
+        out['schedule'] = {'enabled': enabled, 'days': [d for d in DAYS if d in days], 'time': at}
+    return out
+
+
+def on_calendar(schedule):
+    return f"{','.join(schedule['days'])} *-*-* {schedule['time']}:00"
+
+
+def choose_disk(configured, connected_ids, disk_state):
+    """The configured disk to clone to: of those connected, the one whose last good
+    clone is oldest (never cloned first), so two disks take turns and one disk
+    simply gets every clone."""
+    candidates = [d for d in configured if d['id'] in connected_ids]
+    if not candidates:
+        return None
+    order = {d['id']: i for i, d in enumerate(configured)}
+    return min(candidates, key=lambda d: ((disk_state.get(d['id']) or {}).get('lastOk') or '', order[d['id']]))
+
+
+def autopilot_verdict(fetch):
+    """None when it is fine to stop Signal K, otherwise why not. `fetch(path)` returns
+    (status, parsed JSON or None), or raises ConnectionRefusedError when Signal K
+    is not running at all."""
+    base = '/signalk/v2/api/vessels/self/autopilots'
+    try:
+        status, devices = fetch(base)
+    except ConnectionRefusedError:
+        return None  # Signal K is not running, so stopping it changes nothing
+    if status == 404:
+        return None  # a server without the Autopilot API has no autopilot to keep
+    if status != 200 or not isinstance(devices, dict):
+        return f'cannot read the autopilot state (HTTP {status})'
+    for device in devices:
+        if not re.match(r'^[A-Za-z0-9_.\-]{1,64}$', device):
+            return 'cannot read the autopilot state (odd device id)'
+        status, info = fetch(f'{base}/{device}')
+        if status != 200 or not isinstance(info, dict):
+            return f'cannot read the state of autopilot {device} (HTTP {status})'
+        if info.get('engaged') is True:
+            return f'autopilot {device} is engaged'
+    return None
+
+
+def partition_number(name, sys_block='/sys/class/block'):
+    """The partition number of a partition such as sda2 or nvme0n1p2, from sysfs
+    (older lsblk versions have no PARTN column)."""
+    try:
+        with open(os.path.join(sys_block, os.path.basename(name), 'partition'), encoding='ascii') as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def partition_for(children, number, numbering=partition_number):
+    for child in children or []:
+        if number is not None and numbering(child.get('name') or child.get('path') or '') == str(number):
+            return child.get('path')
+    return None
+
+
+# ---------------------------------------------------------------- the machine
+
+def lsblk():
+    out = run_cmd(['lsblk', '-J', '-b', '-o',
+                   'NAME,PATH,SIZE,MODEL,SERIAL,TRAN,TYPE,PTUUID,MOUNTPOINTS']).stdout
+    return json.loads(out).get('blockdevices', [])
+
+
+def boot_layout():
+    """The disk the system runs from, and the partition numbers of / and /boot/firmware."""
+    root = run_cmd(['findmnt', '-n', '-o', 'SOURCE', '/']).stdout.strip()
+    disk = run_cmd(['lsblk', '-n', '-o', 'PKNAME', root]).stdout.strip()
+    boot = run_cmd(['findmnt', '-n', '-o', 'SOURCE', '/boot/firmware'], check=False).stdout.strip()
+    return {'disk': disk, 'root': partition_number(root), 'boot': partition_number(boot) if boot else None}
+
+
+def is_mounted(device):
+    if any(m for m in device.get('mountpoints') or [] if m):
+        return True
+    return any(is_mounted(c) for c in device.get('children') or [])
+
+
+class Job:
+    """One clone or preparation, with the services it stopped, so they are always
+    started again: at the end, on SIGTERM, and at the next boot after a power cut."""
+
+    def __init__(self, kind):
+        self.kind = kind
+        self.status = read_json(STATUS_FILE, {})
+        self.status.update({'state': 'running', 'kind': kind, 'startedAt': now_iso(),
+                            'phase': 'checking', 'phaseAt': now_iso(), 'detail': '',
+                            'disk': None, 'stopped': self.status.get('stopped') or {}})
+        self.save()
+        self.log = open(LOG_FILE, 'w', encoding='utf-8')
+        os.chmod(LOG_FILE, 0o644)
+
+    def save(self):
+        write_json(STATUS_FILE, self.status)
+
+    def phase(self, name, detail=''):
+        self.status.update({'phase': name, 'phaseAt': now_iso(), 'detail': detail})
+        self.save()
+        self.say(f'-- {name} {detail}'.rstrip())
+
+    def say(self, line):
+        self.log.write(f"{time.strftime('%H:%M:%S')} {line}\n")
+        self.log.flush()
+
+    def clone(self, device, flag, excludes):
+        rpi_clone = shutil.which('rpi-clone') or '/usr/local/sbin/rpi-clone'
+        args = [rpi_clone, device['name'], flag] + [f'--exclude={p}' for p in excludes]
+        self.say('$ ' + ' '.join(args))
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, text=True, errors='replace')
+        tail = []
+        for raw in proc.stdout:
+            line = raw.rstrip()
+            if not line:
+                continue
+            self.say(line)
+            tail = (tail + [line])[-5:]
+            if '=> rsync' in line:
+                source = line.split('=> rsync', 1)[1].split()[0]
+                self.status['detail'] = 'copying ' + ('/' if source == '//' else source)
+                self.save()
+        code = proc.wait()
+        if code != 0:
+            hint = ' '.join(tail[-2:])
+            if 'initialize' in hint.lower() or 'initializ' in ' '.join(tail).lower():
+                raise RuntimeError('the disk needs preparing first (rpi-clone wants to initialize it)')
+            raise RuntimeError(f'rpi-clone exited with {code}: {hint}')
+
+    def stop_services(self, config):
+        containers = []
+        if config.get('stopDocker') and shutil.which('docker'):
+            names = run_cmd(['docker', 'ps', '--format', '{{.Names}}'], check=False).stdout.split()
+            containers = [n for n in names if re.match(r'^[A-Za-z0-9_.\-]+$', n)]
+        self.status['stopped'] = {'signalk': True, 'containers': containers, 'port': config['signalkPort']}
+        self.save()
+        self.say('stopping Signal K' + (f" and {', '.join(containers)}" if containers else ''))
+        run_cmd(['systemctl', 'stop'] + SIGNALK_UNITS, check=False)
+        if containers:
+            run_cmd(['docker', 'stop'] + containers, check=False, timeout=300)
+
+    def start_services(self):
+        restart_stopped(self.say)
+        self.status = read_json(STATUS_FILE, self.status)
+
+    def finish(self, result, reason, disk=None, extra=None):
+        ended = now_iso()
+        entry = {'kind': self.kind, 'startedAt': self.status['startedAt'], 'endedAt': ended,
+                 'result': result, 'reason': reason, 'disk': disk}
+        history = read_json(HISTORY_FILE, [])
+        write_json(HISTORY_FILE, ([entry] + history)[:HISTORY_KEEP])
+        if disk:
+            disks = read_json(DISKS_FILE, {})
+            state = disks.get(disk['id'], {})
+            state['lastAttempt'] = ended
+            state['lastResult'] = result
+            if result == 'ok':
+                state['lastOk'] = ended
+                state.update(extra or {})
+            disks[disk['id']] = state
+            write_json(DISKS_FILE, disks)
+        self.status.update({'state': 'idle', 'phase': result, 'phaseAt': ended, 'detail': reason or ''})
+        self.save()
+        self.say(f'== {result}' + (f': {reason}' if reason else ''))
+        self.log.close()
+
+
+def restart_stopped(say=lambda line: None):
+    """Starts whatever a clone stopped and has not started yet. Safe to call any time."""
+    status = read_json(STATUS_FILE, {})
+    stopped = status.get('stopped') or {}
+    if stopped.get('signalk'):
+        say('starting Signal K')
+        run_cmd(['systemctl', 'start'] + SIGNALK_UNITS, check=False)
+        port = int(stopped.get('port') or 3000)
+        for _ in range(90):  # the containers may need Signal K, so give it a moment
+            try:
+                urllib.request.urlopen(f'http://127.0.0.1:{port}/signalk', timeout=2).close()
+                break
+            except Exception:
+                time.sleep(1)
+    containers = [n for n in stopped.get('containers') or [] if re.match(r'^[A-Za-z0-9_.\-]+$', n)]
+    if containers:
+        say('starting ' + ', '.join(containers))
+        run_cmd(['docker', 'start'] + containers, check=False, timeout=300)
+    if stopped:
+        status['stopped'] = {}
+        write_json(STATUS_FILE, status)
+
+
+def fetch_from(port):
+    def fetch(path):
+        try:
+            with urllib.request.urlopen(f'http://127.0.0.1:{port}{path}', timeout=10) as r:
+                return r.status, json.loads(r.read().decode('utf-8'))
+        except urllib.error.HTTPError as e:
+            return e.code, None
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, ConnectionRefusedError):
+                raise e.reason
+            return 0, None
+        except ValueError:
+            return 200, None
+    return fetch
+
+
+def after_clone(job, device, layout):
+    """Makes sure the clone has its /boot/firmware mount point, and measures it."""
+    extra = {}
+    target = partition_for(device.get('children'), layout['root'])
+    if not target:
+        return extra
+    os.makedirs(MOUNT_POINT, exist_ok=True)
+    if run_cmd(['mount', target, MOUNT_POINT], check=False).returncode != 0:
+        job.say(f'could not mount {target} to check it')
+        return extra
+    try:
+        if layout['boot']:
+            os.makedirs(os.path.join(MOUNT_POINT, 'boot/firmware'), exist_ok=True)
+        st = os.statvfs(MOUNT_POINT)
+        extra = {'cloneSize': st.f_blocks * st.f_frsize, 'cloneFree': st.f_bavail * st.f_frsize}
+    finally:
+        run_cmd(['umount', MOUNT_POINT], check=False)
+    return extra
+
+
+def run_job():
+    """What the service runs: a scheduled or requested clone, or a preparation."""
+    import fcntl  # Linux only; imported here so the tests also run elsewhere
+    lock = open(LOCK_FILE, 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print('another clone is running')
+        return 0
+    request = read_json(REQUEST_FILE, {})
+    try:
+        os.remove(REQUEST_FILE)
+    except OSError:
+        pass
+    kind = 'prepare' if request.get('kind') == 'prepare' else 'clone'
+    job = Job(kind)
+    disk = None
+
+    def on_term(signum, frame):
+        raise SystemExit(143)
+    signal.signal(signal.SIGTERM, on_term)
+
+    try:
+        config = load_config()
+        layout = boot_layout()
+        devices = [d for d in lsblk() if d.get('type') == 'disk' and d.get('name') != layout['disk']]
+        by_id = {disk_id(d): d for d in devices if disk_id(d)}
+
+        if kind == 'prepare':
+            wanted = request.get('id')
+            device = by_id.get(wanted)
+            if not device or device.get('path') != request.get('path'):
+                raise Refused('the disk to prepare is no longer connected')
+            if any(d['id'] == wanted for d in config['disks']):
+                raise Refused('this disk is already a backup disk')
+            if len(config['disks']) >= MAX_DISKS:
+                raise Refused(f'there are already {MAX_DISKS} backup disks')
+            disk = {'id': wanted, 'model': device.get('model'), 'size': device.get('size')}
+        else:
+            disk_state = read_json(DISKS_FILE, {})
+            chosen = choose_disk(config['disks'], set(by_id), disk_state)
+            if not chosen:
+                raise Refused('no backup disk is connected')
+            device = by_id[chosen['id']]
+            disk = {'id': chosen['id'], 'name': chosen.get('name'), 'model': device.get('model'),
+                    'size': device.get('size')}
+        job.status['disk'] = disk
+        job.save()
+
+        if is_mounted(device):
+            raise Refused(f"{device['path']} is mounted")
+        if config.get('checkAutopilot'):
+            why = autopilot_verdict(fetch_from(config['signalkPort']))
+            if why:
+                raise Refused(why)
+
+        excludes = config.get('excludes') or []
+        job.phase('pass1', 'everything running')
+        job.clone(device, '-U' if kind == 'prepare' else '-u', excludes)
+
+        if kind == 'prepare':
+            # rpi-clone gave the new clone its own partition table id; read it back.
+            fresh = next((d for d in lsblk() if d.get('path') == device['path']), device)
+            entry = {'id': disk_id(fresh) or disk['id'], 'serial': fresh.get('serial'),
+                     'ptuuid': fresh.get('ptuuid'), 'model': fresh.get('model'), 'size': fresh.get('size'),
+                     'name': f"Disk {len(config['disks']) + 1}", 'addedAt': now_iso()}
+            config = load_config()
+            config['disks'] = [d for d in config['disks'] if d['id'] != entry['id']] + [entry]
+            write_json(CONFIG_FILE, config)
+            disk = {'id': entry['id'], 'name': entry['name'], 'model': entry['model'], 'size': entry['size']}
+            job.status['disk'] = disk
+            device = fresh
+
+        job.phase('stopping')
+        job.stop_services(config)
+        job.phase('pass2', 'Signal K stopped')
+        try:
+            job.clone(device, '-u', excludes)
+        finally:
+            job.phase('starting')
+            job.start_services()
+        job.phase('finishing')
+        extra = after_clone(job, next((d for d in lsblk() if d.get('path') == device['path']), device), layout)
+        job.finish('ok', None, disk, extra)
+        return 0
+    except Refused as e:
+        job.finish('skipped', str(e), disk)
+        return 0
+    except SystemExit:
+        job.start_services()
+        job.finish('failed', 'stopped before it finished', disk)
+        raise
+    except Exception as e:  # noqa: BLE001 - every failure is reported in the status
+        job.start_services()
+        job.finish('failed', str(e), disk)
+        return 1
+
+
+# ---------------------------------------------------------------- commands from the plugin
+
+def start_service():
+    run_cmd(['systemctl', 'start', '--no-block', SERVICE])
+
+
+def service_active():
+    state = run_cmd(['systemctl', 'is-active', SERVICE], check=False).stdout.strip()
+    return state in ('active', 'activating')
+
+
+def cmd_start(_args):
+    if service_active():
+        raise Refused('a clone is already running')
+    write_json(REQUEST_FILE, {'kind': 'clone'}, 0o600)
+    start_service()
+
+
+def cmd_prepare(args):
+    if len(args) != 2:
+        raise Refused('usage: prepare <disk id> <device>')
+    wanted, path = check_id(args[0]), check_dev(args[1])
+    if service_active():
+        raise Refused('a clone is already running')
+    config = load_config()
+    if len(config['disks']) >= MAX_DISKS:
+        raise Refused(f'there are already {MAX_DISKS} backup disks')
+    if any(d['id'] == wanted for d in config['disks']):
+        raise Refused('this disk is already a backup disk')
+    layout = boot_layout()
+    device = next((d for d in lsblk() if d.get('path') == path), None)
+    if not device or device.get('type') != 'disk' or device.get('name') == layout['disk']:
+        raise Refused('not a disk that can be prepared')
+    if disk_id(device) != wanted:
+        raise Refused('the disk at that device is not the one chosen')
+    if is_mounted(device):
+        raise Refused(f'{path} is mounted; unmount it first')
+    write_json(REQUEST_FILE, {'kind': 'prepare', 'id': wanted, 'path': path}, 0o600)
+    start_service()
+
+
+def cmd_forget(args):
+    if len(args) != 1:
+        raise Refused('usage: forget <disk id>')
+    wanted = check_id(args[0])
+    config = load_config()
+    config['disks'] = [d for d in config['disks'] if d['id'] != wanted]
+    for i, d in enumerate(config['disks']):
+        d['name'] = f'Disk {i + 1}'
+    write_json(CONFIG_FILE, config)
+
+
+def apply_schedule(schedule):
+    os.makedirs(os.path.dirname(TIMER_DROPIN), exist_ok=True)
+    with open(TIMER_DROPIN, 'w', encoding='utf-8') as f:
+        f.write(f'[Timer]\nOnCalendar=\nOnCalendar={on_calendar(schedule)}\n')
+    run_cmd(['systemctl', 'daemon-reload'])
+    run_cmd(['systemctl', 'enable' if schedule['enabled'] else 'disable', '--now', TIMER])
+
+
+def cmd_set(args):
+    if len(args) != 1:
+        raise Refused('usage: set <json>')
+    try:
+        data = json.loads(args[0])
+    except ValueError:
+        raise Refused('settings are not JSON') from None
+    changes = check_settings(data)
+    config = load_config()
+    config.update(changes)
+    write_json(CONFIG_FILE, config)
+    if 'schedule' in changes:
+        apply_schedule(config['schedule'])
+
+
+def cmd_cancel(_args):
+    if not service_active():
+        raise Refused('no clone is running')
+    run_cmd(['systemctl', 'stop', '--no-block', SERVICE])
+
+
+def cmd_recover(_args):
+    """Run at boot and after the service stops: starts what a clone left stopped, and
+    records a clone that a power cut or reboot interrupted."""
+    restart_stopped(print)
+    status = read_json(STATUS_FILE, {})
+    if status.get('state') == 'running' and not service_active():
+        ended = now_iso()
+        history = read_json(HISTORY_FILE, [])
+        entry = {'kind': status.get('kind'), 'startedAt': status.get('startedAt'), 'endedAt': ended,
+                 'result': 'failed', 'reason': 'interrupted (power cut or reboot)', 'disk': status.get('disk')}
+        write_json(HISTORY_FILE, ([entry] + history)[:HISTORY_KEEP])
+        status.update({'state': 'idle', 'phase': 'failed', 'phaseAt': ended,
+                       'detail': 'interrupted (power cut or reboot)'})
+        write_json(STATUS_FILE, status)
+
+
+def cmd_version(_args):
+    print(HELPER_VERSION)
+
+
+def cmd_run(_args):
+    return run_job()
+
+
+COMMANDS = {
+    'run': cmd_run, 'recover': cmd_recover, 'start': cmd_start, 'prepare': cmd_prepare,
+    'forget': cmd_forget, 'set': cmd_set, 'cancel': cmd_cancel, 'version': cmd_version,
+}
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] not in COMMANDS:
+        print('usage: signalk-disk-clone-helper ' + '|'.join(COMMANDS), file=sys.stderr)
+        return 2
+    if os.geteuid() != 0:
+        print('must run as root', file=sys.stderr)
+        return 2
+    os.makedirs(STATE_DIR, exist_ok=True)
+    try:
+        return COMMANDS[argv[1]](argv[2:]) or 0
+    except Refused as e:
+        print(str(e), file=sys.stderr)
+        return 3
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

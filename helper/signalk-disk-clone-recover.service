@@ -1,0 +1,11 @@
+[Unit]
+Description=Start what an interrupted disk clone left stopped (signalk-disk-clone)
+After=docker.service signalk.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/signalk-disk-clone-helper recover
+
+[Install]
+WantedBy=multi-user.target

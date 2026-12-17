@@ -1,0 +1,15 @@
+signalk-disk-clone
+Copyright 2026 Aitonos
+
+Licensed under the GNU Affero General Public License, Version 3.0 or
+later (the "License"); you may not use this project except in
+compliance with the License. You may obtain a copy of the License
+in the LICENSE file next to this NOTICE, or at:
+
+    https://www.gnu.org/licenses/agpl-3.0.html
+
+
+THIRD-PARTY SOFTWARE
+
+The clones are made by rpi-clone (https://github.com/geerlingguy/rpi-clone),
+which is installed separately and is not part of this package.

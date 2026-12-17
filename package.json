@@ -1,0 +1,48 @@
+{
+  "name": "signalk-disk-clone",
+  "version": "0.1.0",
+  "description": "A bootable copy of the computer that runs Signal K, on one or two backup disks that take turns, with a page to follow it and a warning when it falls behind",
+  "main": "index.js",
+  "keywords": [
+    "signalk-node-server-plugin",
+    "signalk-webapp",
+    "signalk-category-utility",
+    "signalk-category-hardware",
+    "raspberry-pi",
+    "backup",
+    "rpi-clone"
+  ],
+  "author": {
+    "name": "Aitonos",
+    "url": "https://github.com/Aitonos"
+  },
+  "license": "AGPL-3.0-or-later",
+  "signalk-plugin-enabled-by-default": true,
+  "signalk": {
+    "displayName": "Disk Clone",
+    "appIcon": "./icon.png"
+  },
+  "files": [
+    "index.js",
+    "helper",
+    "public",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "engines": {
+    "node": ">=18.15"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Aitonos/signalk-disk-clone.git"
+  },
+  "homepage": "https://github.com/Aitonos/signalk-disk-clone#readme",
+  "bugs": {
+    "url": "https://github.com/Aitonos/signalk-disk-clone/issues"
+  },
+  "scripts": {
+    "test": "node --test test/plugin.test.js && python3 -m unittest discover -s test -p \"test_*.py\""
+  }
+}

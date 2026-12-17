@@ -32,7 +32,11 @@ const runFile = (file, args, timeout = 30000, input = null) => new Promise((reso
   const child = execFile(file, args, { timeout }, (error, stdout, stderr) => {
     resolve({ code: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout: String(stdout), stderr: String(stderr) })
   })
-  if (child.stdin) child.stdin.end(input == null ? '' : input)
+  if (!child.stdin) return
+  // A command that ends before reading its input must not throw EPIPE into Signal K.
+  child.stdin.on('error', () => {})
+  if (input == null) child.stdin.end()
+  else child.stdin.end(input)
 })
 
 // Same rule as the helper: a disk keeps its serial number when it is prepared again.

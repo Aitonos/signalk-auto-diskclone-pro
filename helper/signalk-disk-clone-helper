@@ -21,7 +21,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 # Raised whenever the plugin needs a newer helper; the page then asks to run install.sh again.
-HELPER_VERSION = 4
+HELPER_VERSION = 5
 
 CONFIG_DIR = '/etc/signalk-disk-clone'
 CONFIG_FILE = os.path.join(CONFIG_DIR, 'config.json')
@@ -34,7 +34,8 @@ REQUEST_FILE = os.path.join(STATE_DIR, 'request.json')
 LOCK_FILE = os.path.join(STATE_DIR, 'lock')
 LEDGER_FILE = os.path.join(STATE_DIR, 'ledger.jsonl')
 SMART_FILE = os.path.join(STATE_DIR, 'smart.json')
-ORIGIN_FILE = os.path.join(STATE_DIR, 'origin.json')   # only on a copy: where and when it was made
+ORIGIN_FILE = os.path.join(STATE_DIR, 'origin.json')
+SPEED_FILE = os.path.join(STATE_DIR, 'speed.json')   # only on a copy: where and when it was made
 TELEGRAM_FILE = os.path.join(CONFIG_DIR, 'telegram.json')      # root only: holds the bot token
 TELEGRAM_PUBLIC = os.path.join(STATE_DIR, 'telegram.json')     # the same, without the token
 MOUNT_POINT = '/mnt/signalk-disk-clone'
@@ -1314,7 +1315,7 @@ def cmd_telegram_detect(_args):
         raise Refused('No message yet. Open your bot, press Start, and try again.')
     settings.update(source='own', chatId=chat['id'])
     save_telegram(settings)
-    telegram_send(f'✅ Disk Clone on {socket.gethostname()} is connected. Backup messages will arrive here.',
+    telegram_send(f'✅ AutoDisk Clone Pro on {socket.gethostname()} is connected. Backup messages will arrive here.',
                   settings=settings)
     print(json.dumps(chat))
 
@@ -1336,20 +1337,133 @@ def cmd_sizes(args):
     if not (folder == '/' or EXCLUDE_RE.match(folder)) or '/../' in folder + '/' or not os.path.isdir(folder) \
             or os.path.realpath(folder) != folder:
         raise Refused('Not a folder')
-    r = run_cmd(['du', '-x', '-B1', '--max-depth=1', folder], check=False, timeout=180)
+    r = run_cmd(['du', '-x', '-a', '-B1', '--max-depth=1', folder], check=False, timeout=180)
     needed = essentials(load_config())
     rows = []
     for line in r.stdout.splitlines():
         size, _, path = line.partition('\t')
         if path and path != folder and size.isdigit():
+            is_dir = os.path.isdir(path) and not os.path.islink(path)
             rows.append({'path': path, 'size': int(size), 'needed': bool(exclude_problem(path, needed)),
-                         'folders': count_folders(path)})
+                         'kind': 'folder' if is_dir else 'file', 'folders': count_folders(path) if is_dir else None})
     rows.sort(key=lambda x: -x['size'])
-    print(json.dumps({'folder': folder, 'folders': rows[:60]}))
+    print(json.dumps({'folder': folder, 'folders': rows[:80], 'more': max(0, len(rows) - 80)}))
+
+
+# ---- is a disk good enough for backups?
+
+def usb_link(device_name, sys_block='/sys/block'):
+    """The USB speed a disk is connected at, in Mbit/s, and its driver (uas is the
+    fast one), from sysfs. (None, None) when it is not a USB disk."""
+    here = os.path.realpath(os.path.join(sys_block, device_name))
+    speed = driver = None
+    while here and here != '/' and '/usb' in here:
+        if driver is None and os.path.islink(os.path.join(here, 'driver')) and ':' in os.path.basename(here):
+            driver = os.path.basename(os.path.realpath(os.path.join(here, 'driver')))
+        text = read_text(os.path.join(here, 'speed')).strip()
+        if text:
+            try:
+                speed = int(float(text))
+            except ValueError:
+                speed = None
+            break
+        here = os.path.dirname(here)
+    return speed, driver
+
+
+def speed_verdict(usb, read, write, errors):
+    """good, slow or unsuitable, with the reasons, from a speed test."""
+    notes = []
+    if errors:
+        return 'unsuitable', [f'it gave errors while being read: {errors}']
+    if usb is not None and usb < 5000:
+        notes.append('it is connected at USB 2 speed: use a blue USB 3 port, and a USB 3 enclosure and cable')
+    if read is not None and read < 100:
+        notes.append(f'it reads at only {read:.0f} MB/s (100 MB/s or more is good)')
+    if write is not None and write < 50:
+        notes.append(f'it writes at only {write:.0f} MB/s (50 MB/s or more is good)')
+    if (read is not None and read < 30) or (write is not None and write < 10):
+        return 'unsuitable', notes
+    return ('slow' if notes else 'good'), notes
+
+
+def timed_dd(args, timeout):
+    start = time.monotonic()
+    r = run_cmd(['dd'] + args + ['status=none'], check=False, timeout=timeout)
+    return time.monotonic() - start, r
+
+
+def cmd_speedtest(args):
+    """Measures a disk: its USB speed, how fast it reads (1 GB from the start, nothing
+    is changed) and, for a backup disk, how fast it writes (a 512 MB file on its copy,
+    removed after)."""
+    import fcntl
+    if len(args) != 1:
+        raise Refused('usage: speedtest <disk id>')
+    wanted = check_id(args[0])
+    lock = open(LOCK_FILE, 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise Refused('a clone is running; test the disk afterwards') from None
+    layout = boot_layout()
+    device = next((d for d in lsblk() if d.get('type') == 'disk' and disk_id(d) == wanted
+                   and d.get('name') != layout['disk']), None)
+    if not device:
+        raise Refused('that disk is not connected')
+    config = load_config()
+    is_backup = any(d['id'] == wanted for d in config['disks'])
+    usb, driver = usb_link(device['name'])
+    result = {'at': now_iso(), 'usb': usb, 'driver': driver, 'read': None, 'write': None, 'errors': None}
+    seconds, r = timed_dd([f"if={device['path']}", 'of=/dev/null', 'bs=4M', 'count=256', 'iflag=direct'], 300)
+    if r.returncode != 0:
+        result['errors'] = (r.stderr.strip().splitlines() or ['read failed'])[-1][:200]
+    else:
+        result['read'] = round(1024 / max(seconds, 0.001), 1)
+    if is_backup and not result['errors'] and not is_mounted(device):
+        root = partition_for(device.get('children'), layout['root'])
+        if root and run_cmd(['mount', root, MOUNT_POINT], check=False).returncode == 0:
+            target = os.path.join(MOUNT_POINT, '.disk-clone-speedtest')
+            try:
+                seconds, r = timed_dd(['if=/dev/zero', f'of={target}', 'bs=4M', 'count=128', 'oflag=direct',
+                                       'conv=fsync'], 300)
+                if r.returncode == 0:
+                    result['write'] = round(512 / max(seconds, 0.001), 1)
+                else:
+                    result['errors'] = (r.stderr.strip().splitlines() or ['write failed'])[-1][:200]
+            finally:
+                try:
+                    os.remove(target)
+                except OSError:
+                    pass
+                run_cmd(['umount', MOUNT_POINT], check=False)
+    result['verdict'], result['notes'] = speed_verdict(usb, result['read'], result['write'], result['errors'])
+    results = read_json(SPEED_FILE, {})
+    results[wanted] = result
+    write_json(SPEED_FILE, results)
+    print(json.dumps(result))
+
+
+def cmd_unplugged(args):
+    """A backup disk was unplugged: says so on Telegram, unless Alert Center already
+    passes the plugin's warning on."""
+    if len(args) != 1:
+        raise Refused('usage: unplugged <disk id>')
+    wanted = check_id(args[0])
+    config = load_config()
+    settings = load_telegram()
+    if settings['source'] == 'off' or alert_center_will_send(config):
+        return
+    d = disk_entry(config, wanted) or {'name': 'a backup disk'}
+    serial = d.get('serial') or ''
+    telegram_send(f"⚠️ Backup disk {d.get('name')} ({d.get('model') or 'disk'}"
+                  f"{', serial ' + serial if serial else ''}) was unplugged from {socket.gethostname()} "
+                  f"at {datetime.now().strftime('%H:%M')}.\nIf it wasn't you, find out who.",
+                  settings=settings, config=config)
 
 
 def cmd_telegram_test(_args):
-    why = telegram_send(f'👋 Test message from Disk Clone on {socket.gethostname()}. '
+    why = telegram_send(f'👋 Test message from AutoDisk Clone Pro on {socket.gethostname()}. '
                         'Backup reports will arrive here.')
     if why:
         raise Refused(why)
@@ -1385,6 +1499,7 @@ COMMANDS = {
     'forget': cmd_forget, 'rename': cmd_rename, 'set': cmd_set, 'cancel': cmd_cancel, 'version': cmd_version,
     'smart': cmd_smart, 'telegram-set': cmd_telegram_set, 'telegram-test': cmd_telegram_test, 'report': cmd_report,
     'telegram-token': cmd_telegram_token, 'telegram-detect': cmd_telegram_detect, 'sizes': cmd_sizes,
+    'speedtest': cmd_speedtest, 'unplugged': cmd_unplugged,
 }
 
 

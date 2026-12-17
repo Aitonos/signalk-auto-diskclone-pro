@@ -1,7 +1,7 @@
 {
   "name": "signalk-disk-clone",
   "version": "0.2.0",
-  "description": "A bootable copy of the computer that runs Signal K, on one or two backup disks that take turns, with a page to follow it and a warning when it falls behind",
+  "description": "Your boat computer, cloned and ready to swap in. Automatic bootable backups to USB disks that take turns, checked after every copy, with disk health, Telegram reports and an alarm if a backup disk goes missing.",
   "main": "index.js",
   "keywords": [
     "signalk-node-server-plugin",
@@ -19,7 +19,7 @@
   "license": "AGPL-3.0-or-later",
   "signalk-plugin-enabled-by-default": true,
   "signalk": {
-    "displayName": "Disk Clone",
+    "displayName": "AutoDisk Clone Pro",
     "appIcon": "./icon.png"
   },
   "files": [

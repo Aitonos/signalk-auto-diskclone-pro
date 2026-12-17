@@ -408,3 +408,40 @@ class TelegramSetup(unittest.TestCase):
         self.assertIsNone(helper.latest_chat([]))
         self.assertEqual(helper.latest_chat([{'message': {'chat': {'id': -100, 'title': 'Boat'}}}]),
                          {'id': '-100', 'name': 'Boat'})
+
+
+class Speed(unittest.TestCase):
+    def test_a_good_usb3_ssd(self):
+        self.assertEqual(helper.speed_verdict(5000, 380.0, 290.0, None), ('good', []))
+
+    def test_usb2_is_slow(self):
+        verdict, notes = helper.speed_verdict(480, 40.0, None, None)
+        self.assertEqual(verdict, 'slow')
+        self.assertIn('USB 2', notes[0])
+
+    def test_a_cheap_flash_drive_is_unsuitable(self):
+        verdict, notes = helper.speed_verdict(5000, 120.0, 8.0, None)
+        self.assertEqual(verdict, 'unsuitable')
+        self.assertIn('writes at only 8 MB/s', notes[0])
+
+    def test_errors_are_unsuitable(self):
+        self.assertEqual(helper.speed_verdict(5000, None, None, 'Input/output error')[0], 'unsuitable')
+
+    @unittest.skipIf(os.name == 'nt', 'sysfs paths have colons, which Windows does not allow')
+    def test_usb_link_from_sysfs(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = os.path.join(tmp, 'devices', 'usb4', '4-1')
+            iface = os.path.join(dev, '4-1:1.0')
+            block = os.path.join(iface, 'host0', 'block', 'sda')
+            os.makedirs(block)
+            os.makedirs(os.path.join(tmp, 'drivers', 'uas'))
+            with open(os.path.join(dev, 'speed'), 'w') as f:
+                f.write('5000\n')
+            try:
+                os.symlink(os.path.join(tmp, 'drivers', 'uas'), os.path.join(iface, 'driver'))
+                os.makedirs(os.path.join(tmp, 'sys_block'))
+                os.symlink(block, os.path.join(tmp, 'sys_block', 'sda'))
+            except (OSError, NotImplementedError):
+                self.skipTest('no symlinks here')
+            self.assertEqual(helper.usb_link('sda', os.path.join(tmp, 'sys_block')), (5000, 'uas'))

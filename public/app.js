@@ -1,4 +1,4 @@
-// Disk Clone page. Plain script, no build step.
+// AutoDisk Clone Pro page. Plain script, no build step.
 (() => {
   const API = '/plugins/signalk-disk-clone'
   const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
@@ -14,7 +14,7 @@
   let state = null
   let wasRunning = false
   let preparing = null
-  const dirty = { schedule: false, options: false, telegram: false }
+  const dirty = { schedule: false, options: false, telegram: false, security: false }
   const PIN_KEY = 'signalk-disk-clone-pin'
 
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
@@ -109,88 +109,50 @@
     $('setup').hidden = state.setup === 'ok'
     $('setupWhy').textContent = why || ''
     $('setupCommand').textContent = state.setupCommand
-    for (const id of ['cloneNow', 'saveSchedule', 'saveOptions', 'saveTelegram', 'testTelegram', 'readSmart',
-      'chooseFolders', 'tgCheckToken', 'tgDetect']) {
+    for (const id of ['cloneNow', 'saveSchedule', 'saveOptions', 'saveTelegram', 'testTelegram',
+      'chooseFolders', 'tgCheckToken', 'tgDetect', 'setPin', 'removePin']) {
       $(id).disabled = state.setup !== 'ok'
     }
   }
 
-  function renderNow () {
-    const s = state.status || {}
-    const running = s.state === 'running'
-    $('idle').hidden = running
-    $('running').hidden = !running
-    const sys = state.system
-    const origin = state.origin
-    $('systemDisk').innerHTML = sys
-      ? `${label(sys, sys.model)}${origin ? ' <span class="sticker">Origin: backup copy</span>' : ''}` +
-        (origin ? `<br><span class="hint">This disk is a backup copy made ${esc(when(origin.copiedAt))}${origin.from && origin.from.model ? ' from ' + esc(origin.from.model) + (origin.from.serial ? ' (serial ' + esc(origin.from.serial) + ')' : '') : ''}${origin.to && origin.to.name ? ', where it was called ' + esc(origin.to.name) : ''}.</span>` : '')
-      : '–'
-    const last = state.history[0]
-    const lastDisk = last && last.disk ? { ...last.disk, ...(backupName(last.disk.id) || {}) } : null
-    $('lastClone').innerHTML = last
-      ? `${esc(when(last.endedAt))} · <span class="result-${esc(last.result)}">${esc(last.result)}</span>${last.reason ? ' – ' + esc(last.reason) : ''}` +
-        (lastDisk ? `<br>${label(lastDisk)}` : '')
-      : 'none yet'
-    const scheduled = state.config && state.config.schedule && state.config.schedule.enabled
-    const next = nextDisk()
-    $('nextClone').innerHTML = (scheduled ? esc(state.nextRun || 'scheduled') : 'not scheduled') +
-      (state.config && state.config.disks.length
-        ? '<br>' + (next ? label(next) : '<span class="warning">no backup disk connected</span>')
-        : '')
-    $('cloneNow').disabled = state.setup !== 'ok' || !(state.config && state.config.disks.length)
-    if (running) {
-      const at = STEPS.findIndex(([key]) => key === s.phase)
-      $('steps').innerHTML = STEPS.map(([key, label], i) =>
-        `<li class="${i < at ? 'done' : i === at ? 'current' : ''}">${esc(label)}</li>`).join('')
-      $('runDisk').innerHTML = s.disk ? label(s.disk, s.disk.name || 'New disk') : '–'
-      $('runTime').textContent = duration(s.startedAt, new Date().toISOString())
-      $('runDetail').textContent = s.detail || '–'
-    }
+  // Re-drawing a part keeps the ⓘ boxes that were open in it open.
+  function draw (el, html) {
+    const open = new Set([...el.querySelectorAll('details[data-key][open]')].map((d) => d.dataset.key))
+    el.innerHTML = html
+    for (const d of el.querySelectorAll('details[data-key]')) if (open.has(d.dataset.key)) d.open = true
+  }
+  const info = (key, title, body) => `<details class="info" data-key="${esc(key)}"><summary>${title}</summary><div class="infobody">${body}</div></details>`
+
+  function smartLine (s) {
+    if (!s) return 'health not read yet'
+    if (!s.available) return esc(s.note || 'no health readings')
+    const parts = s.problems && s.problems.length
+      ? [`<span class="warning">problems: ${esc(s.problems.join(', '))}</span>`]
+      : ['<span class="result-ok">healthy</span>']
+    if (s.percentUsed != null) parts.push(`${esc(s.percentUsed)}% worn`)
+    if (s.temperature != null) parts.push(`${esc(s.temperature)} °C`)
+    return parts.join(' · ')
   }
 
-  function renderDisks () {
-    const config = state.config || { disks: [] }
-    const connected = new Map(state.disks.map((d) => [d.id, d]))
-    const backups = config.disks || []
-    const busy = (state.status || {}).state === 'running' && (state.status.disk || {}).id
-    $('disksTitle').textContent = backups.length === 1 ? 'Backup disk' : 'Backup disks'
-    $('turns').textContent = backups.length >= 2
-      ? `The ${backups.length} disks take turns: each copy goes to the connected disk whose copy is the oldest. A disk that is not connected is simply left for later.`
-      : backups.length === 1
-        ? `There is one backup disk, so every copy goes to ${backups[0].name}.`
-        : 'No backup disk yet. Connect a USB disk at least as big as what this computer uses, and choose it below.'
-    const connectedBackups = backups.filter((d) => connected.has(d.id)).length
-    $('sumDisks').textContent = backups.length
-      ? `${backups.length} ${backups.length === 1 ? 'disk' : 'disks'}, ${connectedBackups} connected`
-      : 'none yet'
-    $('backupDisks').innerHTML = backups.map((d) => {
-      const st = state.diskState[d.id] || {}
-      const here = connected.get(d.id)
-      const seenAt = (state.lastSeen || {})[d.id]
-      return `<div class="disk">
-        <div class="title">${label(d)}</div>
-        <div class="meta">${!here ? 'Not connected' + (seenAt ? ' · last connected ' + esc(when(seenAt)) + ' (' + esc(ago(seenAt)) + ')' : '') : busy === d.id ? '<span class="warning">Copying now: don\'t unplug it</span>' : 'Connected · safe to unplug'}</div>
-        <div class="meta">Last good clone: ${st.lastOk ? esc(when(st.lastOk)) + ' (' + esc(ago(st.lastOk)) + ')' : 'none yet'}${st.lastResult && st.lastResult !== 'ok' ? ' · last try: <span class="result-' + esc(st.lastResult) + '">' + esc(st.lastResult) + '</span>' : ''}</div>
-        ${checkLine(st)}
-        <button class="secondary" data-rename="${esc(d.id)}">Rename</button>
-        <button class="secondary" data-forget="${esc(d.id)}">Remove from backup disks</button>
-      </div>`
-    }).join('') || '<p class="hint">None.</p>'
-    const others = state.disks.filter((d) => !d.backup)
-    $('otherDisks').innerHTML = others.map((d) => `<div class="disk">
-        <div class="title">${label(d, d.usedBefore ? d.usedBefore.join(' / ') : d.model || d.name)}</div>
-        ${d.usedBefore ? `<div class="meta">Used before as backup disk${d.lastCopy ? ', last copy ' + esc(when(d.lastCopy)) : ''}. It may still hold an older copy.</div>` : ''}
-        <div class="meta">${esc(d.path)}${d.tran ? ' · ' + esc(d.tran.toUpperCase()) : ''}${d.mounted ? ' · mounted: unmount it before using it' : ''}</div>
-        ${backups.length < 3 && d.id ? `<button data-prepare="${esc(d.id)}" ${d.mounted || state.setup !== 'ok' || (state.status || {}).state === 'running' ? 'disabled' : ''}>Use as backup disk</button>` : ''}
-      </div>`).join('') || '<p class="hint">None.</p>'
-    $('beforeDisks').innerHTML = (state.before || []).map((d) => `<div class="disk">
-        <div class="title">${label(d, d.usedBefore ? d.usedBefore.join(' / ') : d.model)}</div>
-        <div class="meta">Last connected ${esc(when(d.lastSeen))} (${esc(ago(d.lastSeen))})${d.usedBefore ? ' · last copy ' + (d.lastCopy ? esc(when(d.lastCopy)) : 'none') : ''}</div>
-      </div>`).join('') || '<p class="hint">None.</p>'
-    for (const b of document.querySelectorAll('[data-forget]')) b.onclick = () => forget(b.dataset.forget)
-    for (const b of document.querySelectorAll('[data-rename]')) b.onclick = () => rename(b.dataset.rename)
-    for (const b of document.querySelectorAll('[data-prepare]')) b.onclick = () => openPrepare(b.dataset.prepare)
+  function smartDetails (s) {
+    if (!s || !s.available) return `<p>${smartLine(s)}</p>`
+    const rows = [
+      ['Health', s.passed === false ? '<span class="warning">the disk reports that it is failing</span>' : s.passed ? 'passed' : '–'],
+      ['Wear', s.percentUsed != null ? `${esc(s.percentUsed)}% of its rated life used` : null],
+      ['Spare blocks left', s.availableSpare != null ? `${esc(s.availableSpare)}%` : null],
+      ['Media errors', s.mediaErrors != null ? esc(s.mediaErrors) : null],
+      ['Reallocated sectors', s.reallocated != null ? esc(s.reallocated) : null],
+      ['Sectors waiting', s.pending != null ? esc(s.pending) : null],
+      ['Uncorrectable sectors', s.uncorrectable != null ? esc(s.uncorrectable) : null],
+      ['Temperature', s.temperature != null ? `${esc(s.temperature)} °C` : null],
+      ['Switched on', s.powerOnHours != null ? `${esc(s.powerOnHours)} hours` : null]
+    ].filter(([, v]) => v != null)
+    return `<dl class="facts small">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>`
+  }
+
+  function bar (used, total) {
+    const pct = Math.round(used / total * 100)
+    return `<div class="bar${pct > 85 ? ' warn' : ''}"><span style="width:${pct}%"></span></div>`
   }
 
   // What the last check of a backup disk's copy found.
@@ -198,33 +160,116 @@
     if (!st.checkedAt) return ''
     const fsck = { clean: 'file system clean', corrected: 'file system had small faults, now fixed', errors: '<span class="warning">file system has errors</span>', 'not checked': 'file system not checked' }[st.fsck] || ''
     const boot = st.bootOk === true ? 'starts on its own' : st.bootOk === false ? '<span class="warning">might not start: its start-up files point at another disk</span>' : ''
-    return `<div class="meta">Check of the copy: ${[fsck, boot].filter(Boolean).join(' · ')}</div>`
+    return `<p>Check of the last copy: ${[fsck, boot].filter(Boolean).join(' · ')}</p>`
   }
 
-  function smartLine (s) {
-    if (!s) return 'not read yet'
-    if (!s.available) return esc(s.note || 'no readings')
-    const parts = s.problems && s.problems.length
-      ? [`<span class="warning">problems: ${esc(s.problems.join(', '))}</span>`]
-      : ['<span class="result-ok">healthy</span>']
-    if (s.percentUsed != null) parts.push(`${esc(s.percentUsed)}% worn`)
-    if (s.temperature != null) parts.push(`${esc(s.temperature)} °C`)
-    if (s.powerOnHours != null) parts.push(`${esc(s.powerOnHours)} hours switched on`)
-    return parts.join(' · ')
+  function speedLine (id) {
+    const r = (state.speed || {})[id]
+    if (!r) return '<span class="hint">Speed not tested yet.</span>'
+    const usb = r.usb ? (r.usb >= 5000 ? `USB 3 (${r.usb / 1000} Gbit/s)` : `<span class="warning">USB 2 (${r.usb} Mbit/s)</span>`) : ''
+    const verdict = { good: '<span class="result-ok">good for backups</span>', slow: '<span class="warning">slow</span>', unsuitable: '<span class="result-failed">not suitable for backups</span>' }[r.verdict] || ''
+    const parts = [usb, r.read != null ? `reads ${esc(Math.round(r.read))} MB/s` : '', r.write != null ? `writes ${esc(Math.round(r.write))} MB/s` : '', verdict].filter(Boolean)
+    return `Speed test ${esc(ago(r.at))}: ${parts.join(' · ')}${(r.notes || []).length ? '<br><span class="hint">' + r.notes.map(esc).join('; ') + '.</span>' : ''}`
   }
 
-  function renderHealth () {
-    const smart = state.smart
+  function renderNow () {
+    const s = state.status || {}
+    const running = s.state === 'running'
+    $('idle').hidden = running
+    $('running').hidden = !running
+    const smart = state.smart || {}
     const sys = state.system
-    const rows = [`<div class="health">${sys ? label(sys, "This computer's disk") : "<b>This computer's disk</b>"}<br>${smartLine(smart && smart.system)}</div>`]
-    for (const d of (state.config || { disks: [] }).disks) {
-      const s = smart && smart.disks && smart.disks[d.id]
-      const here = state.disks.some((x) => x.id === d.id)
-      rows.push(`<div class="health">${label(d)}<br>${s ? smartLine(s) : here ? 'not read yet' : 'not connected when last read'}</div>`)
+    const origin = state.origin
+    const boot = state.boot
+    draw($('systemDisk'), sys
+      ? `${label(sys, sys.model)}${origin ? ' <span class="sticker">Origin: backup copy</span>' : ''}` +
+        (origin ? `<br><span class="hint">This disk is a backup copy made ${esc(when(origin.copiedAt))}${origin.from && origin.from.model ? ' from ' + esc(origin.from.model) + (origin.from.serial ? ' (serial ' + esc(origin.from.serial) + ')' : '') : ''}${origin.to && origin.to.name ? ', where it was called ' + esc(origin.to.name) : ''}.</span>` : '') +
+        `<br>${smartLine(smart.system)}${boot ? ` · ${esc(size(boot.used))} used of ${esc(size(boot.size))}` : ''}` +
+        info('sys', 'Health and space', smartDetails(smart.system) +
+          (boot ? `<p>${esc(size(boot.used))} used of ${esc(size(boot.size))}</p>${bar(boot.used, boot.size)}` : '') +
+          `<p class="hint">${state.smartBusy ? 'Reading the disks…' : smart.at ? 'Health read ' + esc(when(smart.at)) + '.' : ''}</p>` +
+          `<button class="secondary" data-action="smart" ${state.smartBusy || state.setup !== 'ok' ? 'disabled' : ''}>Read the disks again</button>`)
+      : '–')
+
+    const config = state.config || { disks: [] }
+    const backups = config.disks || []
+    const connected = new Set(state.disks.map((d) => d.id))
+    const busy = running && (s.disk || {}).id
+    $('backupsTitle').textContent = backups.length > 1 ? 'Backs up to, in turns' : 'Backs up to'
+    draw($('backupDisks'), backups.map((d) => {
+      const st = state.diskState[d.id] || {}
+      const seenAt = (state.lastSeen || {})[d.id]
+      const sm = (smart.disks || {})[d.id]
+      const where = !connected.has(d.id)
+        ? 'not connected' + (seenAt ? ', last connected ' + esc(when(seenAt)) + ' (' + esc(ago(seenAt)) + ')' : '')
+        : busy === d.id ? '<span class="warning">copying now: don\'t unplug it</span>' : 'connected · safe to unplug'
+      const tooSmall = boot && d.size && boot.used > d.size * 0.95
+      return `<div class="backup">
+        ${label(d)}<br>
+        <span class="hint">${where}</span><br>
+        Last good clone: ${st.lastOk ? esc(when(st.lastOk)) + ' (' + esc(ago(st.lastOk)) + ')' : 'none yet'}${st.lastResult && st.lastResult !== 'ok' ? ' · last try: <span class="result-' + esc(st.lastResult) + '">' + esc(st.lastResult) + '</span>' : ''}
+        ${tooSmall ? `<br><span class="warning">${esc(d.name)} is too small for what this computer uses.</span>` : ''}
+        ${info('disk:' + d.id, 'Health, space and checks',
+          smartDetails(sm) +
+          (st.cloneSize ? `<p>After its last clone: ${esc(size(st.cloneSize - st.cloneFree))} used, ${esc(size(st.cloneFree))} free</p>${bar(st.cloneSize - st.cloneFree, st.cloneSize)}` : '<p>Space is measured after its first clone.</p>') +
+          checkLine(st) + `<p>${speedLine(d.id)}</p>` +
+          `<button class="secondary" data-rename="${esc(d.id)}">Rename</button>
+           <button class="secondary" data-speed="${esc(d.id)}" ${!connected.has(d.id) || running ? 'disabled' : ''}>Test speed</button>
+           <button class="secondary" data-forget="${esc(d.id)}">Remove from backup disks</button>`)}
+      </div>`
+    }).join('') || 'no backup disk yet: see <b>2. Add a backup disk</b>')
+    $('turns').textContent = backups.length >= 2
+      ? `The ${backups.length} disks take turns: each copy goes to the connected disk whose copy is the oldest. A disk that is not connected is simply left for later.`
+      : backups.length === 1 ? `There is one backup disk, so every copy goes to ${backups[0].name}.` : ''
+
+    const gone = state.unplugged || []
+    $('unplugged').hidden = !gone.length
+    $('unplugged').innerHTML = gone.length
+      ? `⚠ ${gone.map((d) => `<b>${esc(d.name)}</b> was unplugged ${esc(when(d.at))}`).join('; ')}. If it wasn't you, find out who. <button data-action="unplug-ok" class="secondary">It was me</button>`
+      : ''
+
+    const last = state.history[0]
+    const lastDisk = last && last.disk ? { ...last.disk, ...(backupName(last.disk.id) || {}) } : null
+    $('lastClone').innerHTML = last
+      ? `${esc(when(last.endedAt))} · <span class="result-${esc(last.result)}">${esc(last.result)}</span>${last.reason ? ' – ' + esc(last.reason) : ''}` +
+        (lastDisk ? `<br>${label(lastDisk)}` : '')
+      : 'none yet'
+    const scheduled = config.schedule && config.schedule.enabled
+    const next = nextDisk()
+    $('nextClone').innerHTML = (scheduled ? esc(state.nextRun || 'scheduled') : 'not scheduled') +
+      (backups.length ? '<br>' + (next ? label(next) : '<span class="warning">no backup disk connected</span>') : '')
+    $('cloneNow').disabled = state.setup !== 'ok' || !backups.length
+    if (running) {
+      const at = STEPS.findIndex(([key]) => key === s.phase)
+      $('steps').innerHTML = STEPS.map(([key, text], i) =>
+        `<li class="${i < at ? 'done' : i === at ? 'current' : ''}">${esc(text)}</li>`).join('')
+      $('runDisk').innerHTML = s.disk ? label(s.disk, s.disk.name || 'New disk') : '–'
+      $('runTime').textContent = duration(s.startedAt, new Date().toISOString())
+      $('runDetail').textContent = s.detail || '–'
     }
-    const at = smart && smart.at ? `<p class="hint">Read ${esc(when(smart.at))}.</p>` : ''
-    $('health').innerHTML = rows.join('') + (state.smartBusy ? '<p class="hint">Reading the disks…</p>' : at)
-    $('readSmart').disabled = state.setup !== 'ok' || state.smartBusy
+  }
+
+  function renderAdd () {
+    const backups = (state.config && state.config.disks) || []
+    const running = (state.status || {}).state === 'running'
+    const others = state.disks.filter((d) => !d.backup)
+    draw($('otherDisks'), others.map((d) => `<div class="disk">
+        <div class="title">${label(d, d.usedBefore ? d.usedBefore.join(' / ') : d.model || d.name)}</div>
+        ${d.usedBefore ? `<div class="meta">Used before as backup disk${d.lastCopy ? ', last copy ' + esc(when(d.lastCopy)) : ''}. It may still hold an older copy.</div>` : ''}
+        <div class="meta">${esc(d.path)}${d.tran ? ' · ' + esc(d.tran.toUpperCase()) : ''}${d.mounted ? ' · mounted: unmount it before using it' : ''}</div>
+        <div class="meta">${d.id ? speedLine(d.id) : ''}</div>
+        ${d.id ? `<button class="secondary" data-speed="${esc(d.id)}" ${running || state.setup !== 'ok' ? 'disabled' : ''}>Test speed</button>` : ''}
+        ${backups.length < 3 && d.id ? `<button data-prepare="${esc(d.id)}" ${d.mounted || state.setup !== 'ok' || running ? 'disabled' : ''}>Use as backup disk</button>` : ''}
+      </div>`).join('') || '<p class="hint">No other disk connected. Connect a USB disk: it is tested for speed by itself, and can then be made a backup disk.</p>')
+  }
+
+  function renderSecurity () {
+    $('pinState').innerHTML = state.pinRequired
+      ? '<span class="result-ok">A PIN is set.</span> Actions on this page ask for it.'
+      : 'No PIN: anyone logged in to Signal K as an administrator can use this page.'
+    $('setPin').textContent = state.pinRequired ? 'Change PIN' : 'Set PIN'
+    $('removePin').hidden = !state.pinRequired
+    if (!dirty.security) $('warnUnplugged').checked = state.warnUnplugged !== false
   }
 
   function renderTelegram () {
@@ -260,44 +305,28 @@
     $('tgNotifier').disabled = source !== 'alert-center'
     const notes = []
     if (ac.forwardsWarnings.length) {
-      notes.push('Alert Center already passes Signal K warnings on to Telegram, so a failed backup reaches you through Alert Center, once, not twice.')
+      notes.push('Alert Center already passes Signal K warnings on to Telegram, so a failed backup or an unplugged disk reaches you through Alert Center, once, not twice.')
     }
     notes.push('If Signal K does not start again after a backup, the message comes straight from this computer, without Signal K.')
     $('tgNote').textContent = notes.join(' ')
   }
 
-  function renderLedger () {
-    $('ledger').innerHTML = (state.ledger || []).map((d) => `<tr>
-      <td>${esc(d.names.join(' / ') || 'disk')}<br><span class="hint">${esc(d.model || '')} ${esc(size(d.size))}${d.serial ? ' · serial ' + esc(d.serial) : ''}</span></td>
-      <td>${esc(d.copies)}</td>
-      <td>${d.lastCopy ? esc(when(d.lastCopy)) + '<br><span class="hint">' + esc(ago(d.lastCopy)) + '</span>' : 'never'}</td>
-      <td>${d.active ? 'backup disk' : 'removed ' + esc(when(d.removedAt))}</td>
-    </tr>`).join('') || '<tr><td colspan="4" class="hint">No disk yet.</td></tr>'
-  }
-
-  function renderSpace () {
-    const rows = []
-    const boot = state.boot
-    if (boot) {
-      const pct = Math.round(boot.used / boot.size * 100)
-      rows.push(`<div>This computer: ${esc(size(boot.used))} used of ${esc(size(boot.size))}</div>
-        <div class="bar${pct > 85 ? ' warn' : ''}"><span style="width:${pct}%"></span></div>`)
+  // Every disk ever used for backups, and disks connected for a while.
+  function renderDiskHistory () {
+    const here = new Set(state.disks.map((d) => d.id))
+    const seen = state.lastSeen || {}
+    const seenText = (id) => here.has(id) ? 'connected now' : seen[id] ? 'last seen ' + esc(when(seen[id])) : ''
+    const rows = (state.ledger || []).map((d) => ({
+      html: `<td>${label({ ...d, name: d.names.join(' / ') })}</td><td>${esc(d.copies)}</td>
+        <td>${d.lastCopy ? esc(when(d.lastCopy)) + '<br><span class="hint">' + esc(ago(d.lastCopy)) + '</span>' : 'never'}</td>
+        <td>${d.active ? 'backup disk' : 'removed ' + esc(when(d.removedAt))}<br><span class="hint">${seenText(d.id)}</span></td>`
+    }))
+    const inLedger = new Set((state.ledger || []).map((d) => d.id))
+    for (const d of state.before || []) {
+      if (inLedger.has(d.id)) continue
+      rows.push({ html: `<td>${label(d, d.model || 'disk')}</td><td>0</td><td>never</td><td>never a backup disk<br><span class="hint">last seen ${esc(when(d.lastSeen))}</span></td>` })
     }
-    for (const d of (state.config || { disks: [] }).disks) {
-      const st = state.diskState[d.id] || {}
-      if (st.cloneSize) {
-        const used = st.cloneSize - st.cloneFree
-        const pct = Math.round(used / st.cloneSize * 100)
-        rows.push(`<div>${esc(d.name)}, after its last clone: ${esc(size(used))} used, ${esc(size(st.cloneFree))} free</div>
-          <div class="bar${pct > 85 ? ' warn' : ''}"><span style="width:${pct}%"></span></div>`)
-      } else {
-        rows.push(`<div>${esc(d.name)}: ${esc(size(d.size))}; space is measured after its first clone</div>`)
-      }
-      if (boot && d.size && boot.used > d.size * 0.95) {
-        rows.push(`<p class="warning">${esc(d.name)} is too small for what this computer uses.</p>`)
-      }
-    }
-    $('space').innerHTML = rows.join('') || '<p class="hint">–</p>'
+    $('diskHistory').innerHTML = rows.map((r) => `<tr>${r.html}</tr>`).join('') || '<tr><td colspan="4" class="hint">No disk yet.</td></tr>'
   }
 
   function renderSettings () {
@@ -322,28 +351,28 @@
     const last = state.history[0]
     $('sumNow').textContent = s.state === 'running' ? 'backing up now'
       : last ? `last ${last.result}, ${ago(last.endedAt)}` : 'no clone yet'
-    const health = state.health
-    const free = (state.config && state.config.disks || []).map((d) => (state.diskState[d.id] || {}).cloneFree).filter((x) => x != null)
-    $('sumHealth').textContent = [health ? (health.state === 'normal' ? 'healthy' : 'problems') : 'not read yet',
-      free.length ? `${size(Math.min(...free))} free on the backup ${free.length === 1 ? 'disk' : 'disks'}` : ''].filter(Boolean).join(' · ')
+    const others = state.disks.filter((d) => !d.backup).length
+    $('sumAdd').textContent = others ? `${others} other ${others === 1 ? 'disk' : 'disks'} connected` : 'no other disk connected'
     const sch = state.config && state.config.schedule
     const ex = (state.config && state.config.excludes || []).length
     $('sumSchedule').textContent = [sch && sch.enabled ? `${sch.days.join(', ')} at ${sch.time}` : 'not scheduled',
       `${ex} ${ex === 1 ? 'exclusion' : 'exclusions'}`].join(' · ')
     const t = state.telegram || {}
     $('sumTelegram').textContent = { own: t.botName ? `own bot @${t.botName}` : 'own bot', 'alert-center': `Alert Center's bot`, off: 'off' }[t.source] || 'off'
+    $('sumSecurity').textContent = [state.pinRequired ? 'PIN set' : 'no PIN', state.warnUnplugged !== false ? 'unplug alarm on' : 'unplug alarm off'].join(' · ')
     const n = (state.ledger || []).length
-    $('sumLedger').textContent = `${n} ${n === 1 ? 'disk' : 'disks'}`
-    $('sumHistory').textContent = last ? `${state.history.length} ${state.history.length === 1 ? 'entry' : 'entries'}` : 'empty'
+    $('sumHistory').textContent = `${state.history.length} ${state.history.length === 1 ? 'backup' : 'backups'} · ${n} ${n === 1 ? 'disk' : 'disks'}`
   }
 
   function renderExcludesNote () {
     const notes = (state.excludes || []).map((e) => {
-      if (e.kind === 'missing') return `${e.path} is not on this computer.`
-      if (e.kind === 'folder' && e.folders) return `${e.path} has ${e.folders} ${e.folders === 1 ? 'folder' : 'folders'} inside; ${e.folders === 1 ? 'it is' : 'they are'} left out too.`
+      if (e.kind === 'missing') return `<div>⚠ ${esc(e.path)} is not on this computer.</div>`
+      if (e.kind === 'folder' && e.folders) {
+        return `<div>⚠ ${esc(e.path)} has ${esc(e.folders)} ${e.folders === 1 ? 'folder' : 'folders'} inside; ${e.folders === 1 ? 'it is' : 'they are'} left out too. <a data-browse="${esc(e.path)}">Check it out</a></div>`
+      }
       return ''
     }).filter(Boolean)
-    $('excludesNote').innerHTML = notes.map((n) => `<div>⚠ ${esc(n)}</div>`).join('')
+    $('excludesNote').innerHTML = notes.join('')
   }
 
   function renderHistory () {
@@ -375,12 +404,11 @@
     renderSetup()
     renderBadge()
     renderNow()
-    renderDisks()
-    renderSpace()
-    renderHealth()
+    renderAdd()
     renderSettings()
     renderTelegram()
-    renderLedger()
+    renderSecurity()
+    renderDiskHistory()
     renderHistory()
     renderSummaries()
     if (!dirty.options) renderExcludesNote()
@@ -402,7 +430,7 @@
       } catch (e) {
         if (!(e.pin && e.status === 403) || tries >= 2) throw e
         sessionStorage.removeItem(PIN_KEY)
-        const pin = prompt(tries ? 'Wrong PIN. Try again:' : 'PIN for Disk Clone:')
+        const pin = prompt(tries ? 'Wrong PIN. Try again:' : 'PIN for AutoDisk Clone Pro:')
         if (!pin) throw e
         sessionStorage.setItem(PIN_KEY, pin.trim())
       }
@@ -419,7 +447,7 @@
       } catch (e) {
         if (e.pin && e.status === 403) {
           sessionStorage.removeItem(PIN_KEY)
-          const pin = prompt(tries ? 'Wrong PIN. Try again:' : 'PIN for Disk Clone:')
+          const pin = prompt(tries ? 'Wrong PIN. Try again:' : 'PIN for AutoDisk Clone Pro:')
           if (pin) { sessionStorage.setItem(PIN_KEY, pin.trim()); continue }
         } else {
           alert(e.login ? 'Log in to Signal K as an administrator first.' : e.message)
@@ -541,11 +569,7 @@
     if (dirty.telegram) return alert('Save first, then send the test message.')
     if (await act('/telegram-test', {})) alert('Sent. Check Telegram.')
   }
-  $('readSmart').onclick = async () => {
-    $('readSmart').disabled = true
-    $('health').insertAdjacentHTML('beforeend', '<p class="hint">Reading the disks, this can take a minute…</p>')
-    await act('/smart', {})
-  }
+
 
   // Choosing folders not to copy, biggest first.
   let excludesBefore = ''
@@ -563,11 +587,12 @@
       const r = await call('/sizes?path=' + encodeURIComponent(folder))
       const out = new Set(chosen())
       $('folderList').innerHTML = r.folders.map((f) => `<div class="folder${out.has(f.path) ? ' out' : ''}">
-          <span class="name">${esc(f.path.split('/').pop())}</span>
+          <span class="name">${f.kind === 'file' ? '📄' : '📁'} ${esc(f.path.split('/').pop())}</span>
           <span class="hint">${esc(size(f.size))}${f.folders ? ` · ${esc(f.folders)} ${f.folders === 1 ? 'folder' : 'folders'} inside` : ''}</span>
-          <button type="button" class="secondary" data-open="${esc(f.path)}">Open</button>
+          ${f.kind === 'file' ? '<span></span>' : `<button type="button" class="secondary" data-open="${esc(f.path)}">Open</button>`}
           ${f.needed ? '<span class="hint">needed</span>' : `<button type="button" data-toggle="${esc(f.path)}">${out.has(f.path) ? 'Copy it' : "Don't copy"}</button>`}
-        </div>`).join('') || '<p class="hint" style="padding:8px">No folders inside.</p>'
+        </div>`).join('') + (r.more ? `<p class="hint" style="padding:8px">and ${esc(r.more)} smaller ones.</p>` : '') ||
+        '<p class="hint" style="padding:8px">Empty.</p>'
       for (const b of document.querySelectorAll('#folderList [data-open]')) b.onclick = () => openFolder(b.dataset.open)
       for (const b of document.querySelectorAll('#folderList [data-toggle]')) {
         b.onclick = () => {
@@ -584,12 +609,13 @@
       $('folderList').innerHTML = `<p class="warning" style="padding:8px">${esc(e.login ? 'Log in to Signal K as an administrator first.' : e.message)}</p>`
     }
   }
-  $('chooseFolders').onclick = () => {
+  function browse (folder) {
     excludesBefore = $('excludes').value
     $('foldersDialog').returnValue = ''
     $('foldersDialog').showModal()
-    openFolder('/')
+    openFolder(folder)
   }
+  $('chooseFolders').onclick = () => browse('/')
   $('foldersDialog').onclose = () => {
     if ($('foldersDialog').returnValue === 'save') $('saveOptions').click()
     else $('excludes').value = excludesBefore
@@ -600,6 +626,57 @@
     dirty.options = false
     await act('/settings', { excludes, checkAutopilot: $('checkAutopilot').checked, stopDocker: $('stopDocker').checked })
   }
+
+  // One click handler for the buttons drawn inside the cards.
+  document.addEventListener('click', (ev) => {
+    const b = ev.target.closest('[data-forget],[data-rename],[data-prepare],[data-speed],[data-action],[data-browse]')
+    if (!b) return
+    if (b.dataset.forget) forget(b.dataset.forget)
+    else if (b.dataset.rename) rename(b.dataset.rename)
+    else if (b.dataset.prepare) openPrepare(b.dataset.prepare)
+    else if (b.dataset.browse) browse(b.dataset.browse)
+    else if (b.dataset.speed) testSpeed(b, b.dataset.speed)
+    else if (b.dataset.action === 'smart') { b.disabled = true; b.textContent = 'Reading the disks…'; act('/smart', {}) }
+    else if (b.dataset.action === 'unplug-ok') act('/unplug-ok', {})
+  })
+
+  async function testSpeed (button, id) {
+    button.disabled = true
+    button.textContent = 'Testing… up to a minute'
+    try {
+      await callWithPin('/speedtest', { id })
+    } catch (e) {
+      alert(e.login ? 'Log in to Signal K as an administrator first.' : e.message)
+    }
+    refresh()
+  }
+
+  $('setPin').onclick = async () => {
+    const pin = $('newPin').value.trim()
+    if (pin.length < 4 || /\s/.test(pin)) return alert('A PIN has 4 or more characters, without spaces.')
+    if (await act('/security', { pin })) {
+      sessionStorage.setItem(PIN_KEY, pin)
+      $('newPin').value = ''
+      alert('PIN set. Keep it somewhere safe.')
+    }
+  }
+  $('removePin').onclick = async () => {
+    if (await act('/security', { pin: '' }, 'Remove the PIN? Anyone logged in to Signal K as an administrator can then use this page.')) {
+      sessionStorage.removeItem(PIN_KEY)
+    }
+  }
+  $('warnUnplugged').addEventListener('change', async () => {
+    dirty.security = true
+    await act('/security', { warnUnplugged: $('warnUnplugged').checked })
+    dirty.security = false
+  })
+
+  // Each time the page is opened, only 1. Now is unfolded, also when coming back to it.
+  function foldSections () {
+    for (const d of document.querySelectorAll('details.section')) d.open = d.id === 'now'
+  }
+  window.addEventListener('pageshow', foldSections)
+  foldSections()
 
   refresh()
 })()

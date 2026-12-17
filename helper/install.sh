@@ -67,4 +67,4 @@ systemctl enable --now signalk-disk-clone-report.timer >/dev/null
 /usr/local/sbin/signalk-disk-clone-helper set "$(python3 -c 'import json; print(json.dumps({"schedule": json.load(open("/etc/signalk-disk-clone/config.json"))["schedule"]}))')"
 command -v smartctl >/dev/null || [ -x /usr/sbin/smartctl ] || \
   echo "Optional: sudo apt install smartmontools, to see the health (SMART) of the disks."
-echo "signalk-disk-clone is set up. Open Disk Clone in Signal K to add a backup disk."
+echo "signalk-disk-clone is set up. Open AutoDisk Clone Pro in Signal K to add a backup disk."

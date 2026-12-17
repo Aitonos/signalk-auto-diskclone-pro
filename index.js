@@ -12,11 +12,13 @@ const { execFile } = require('child_process')
 
 const ID = 'signalk-disk-clone'
 const HELPER = '/usr/local/sbin/signalk-disk-clone-helper'
-const HELPER_VERSION = 4
+const HELPER_VERSION = 5
 const CONFIG_FILE = '/etc/signalk-disk-clone/config.json'
 const STATE_DIR = '/var/lib/signalk-disk-clone'
 const NOTIFICATION = 'notifications.diskClone'
 const HEALTH_NOTIFICATION = 'notifications.diskHealth'
+const UNPLUG_NOTIFICATION = 'notifications.backupDiskUnplugged'
+const SPEED_RETEST_MS = 30 * 24 * 60 * 60 * 1000
 const CHECK_MS = 60 * 1000 // only reads a few small files
 const DAY_MS = 24 * 60 * 60 * 1000
 const SMART_RETRY_MS = 6 * 60 * 60 * 1000
@@ -104,6 +106,14 @@ const assessHealth = ({ smart, config }) => {
   return { state: 'warn', message: `Disk health: ${problems.join('; ')}` }
 }
 
+// The PIN is kept as a salted scrypt hash in the plugin settings, never as text.
+const hashPin = (pin, salt = crypto.randomBytes(16).toString('hex')) =>
+  `scrypt$${salt}$${crypto.scryptSync(String(pin), salt, 32).toString('hex')}`
+const pinMatches = (pin, stored) => {
+  const [kind, salt] = String(stored || '').split('$')
+  return kind === 'scrypt' && Boolean(salt) && sameText(hashPin(pin, salt), stored)
+}
+
 const sameText = (a, b) => {
   const ha = crypto.createHash('sha256').update(String(a)).digest()
   const hb = crypto.createHash('sha256').update(String(b)).digest()
@@ -123,7 +133,15 @@ module.exports = (app, deps = {}) => {
   let timer = null
   const lastSent = {}
   let maxDays = 14
-  let pin = ''
+  let pinHash = ''
+  let options = {}
+  let warnUnplugged = true
+  // Backup disks connected at the last look, and those missing once (a USB disk can
+  // drop for a moment; it counts as unplugged when it is still missing a minute later).
+  let backupsHere = null
+  const missingOnce = new Set()
+  const unplugged = new Map()
+  const testedNow = new Set()
   let pinFails = 0
   let pinLockedUntil = 0
   let smartBusy = false
@@ -254,9 +272,50 @@ module.exports = (app, deps = {}) => {
     })
   }
 
+  const watchBackups = (config, others) => {
+    const backups = (config && config.disks) || []
+    const here = new Set(others.map((d) => d.id))
+    if (backupsHere) {
+      for (const d of backups) {
+        if (here.has(d.id)) {
+          missingOnce.delete(d.id)
+          if (unplugged.delete(d.id)) publishUnplugged()
+        } else if (missingOnce.has(d.id)) {
+          missingOnce.delete(d.id)
+          if (warnUnplugged) {
+            unplugged.set(d.id, { id: d.id, name: d.name, model: d.model, serial: d.serial, at: new Date(now()).toISOString() })
+            publishUnplugged()
+            run('sudo', ['-n', helper, 'unplugged', d.id], 60000)
+          }
+        } else if (backupsHere.has(d.id)) {
+          missingOnce.add(d.id)
+        }
+      }
+    }
+    // backupsHere keeps a disk until it has been missing twice in a row
+    backupsHere = new Set(backups.filter((d) => here.has(d.id) || missingOnce.has(d.id)).map((d) => d.id))
+    // A disk connected for the first time in a month gets a quick read test.
+    const speed = readJson(path.join(stateDir, 'speed.json'), {})
+    for (const d of others) {
+      if (!d.id || d.mounted || testedNow.has(d.id)) continue
+      const last = speed[d.id] && Date.parse(speed[d.id].at)
+      if (last && now() - last < SPEED_RETEST_MS) continue
+      testedNow.add(d.id)
+      run('sudo', ['-n', helper, 'speedtest', d.id], 400000)
+    }
+  }
+
+  const publishUnplugged = () => {
+    const gone = [...unplugged.values()]
+    const label = (d) => `${d.name} (${[d.model, d.serial ? 'serial ' + d.serial : ''].filter(Boolean).join(', ')})`
+    publish(gone.length
+      ? { state: 'warn', message: `Backup disk ${gone.map(label).join(' and ')} was unplugged. If it wasn't you, find out who.` }
+      : { state: 'normal', message: 'The backup disks are where they were' }, UNPLUG_NOTIFICATION)
+  }
+
   const check = () => {
     const f = files()
-    scanDisks(f.config).then((d) => noteSeen(d.others)).catch(() => {})
+    scanDisks(f.config).then((d) => { noteSeen(d.others); watchBackups(f.config, d.others) }).catch(() => {})
     if (!f.config) return
     publish(assess({ config: f.config, history: f.history, diskState: f.diskState, now: now(), maxDays }))
     if (f.smart) publish(assessHealth({ smart: f.smart, config: f.config }), HEALTH_NOTIFICATION)
@@ -285,13 +344,13 @@ module.exports = (app, deps = {}) => {
 
   // The optional PIN: asked for every action, never for looking.
   const pinOk = (req, res) => {
-    if (!pin) return true
+    if (!pinHash) return true
     if (now() < pinLockedUntil) {
       res.status(429).json({ error: 'Too many wrong PINs. Try again in a few minutes.', pin: true })
       return false
     }
     const given = req.headers && req.headers['x-disk-clone-pin']
-    if (typeof given === 'string' && sameText(given, pin)) {
+    if (typeof given === 'string' && pinMatches(given, pinHash)) {
       pinFails = 0
       return true
     }
@@ -313,8 +372,8 @@ module.exports = (app, deps = {}) => {
 
   const plugin = {
     id: ID,
-    name: 'Disk Clone',
-    description: 'A bootable copy of this computer on one or two backup disks, with a page to follow it'
+    name: 'AutoDisk Clone Pro',
+    description: 'Your boat computer, cloned and ready to swap in: automatic bootable backups, checked after every copy'
   }
 
   plugin.schema = {
@@ -327,17 +386,28 @@ module.exports = (app, deps = {}) => {
         minimum: 0,
         default: 14
       },
-      pin: {
-        type: 'string',
-        title: 'PIN for the Disk Clone page (optional)',
-        description: 'When set, the page asks for it before starting, cancelling or changing anything. ' +
-          'Looking stays open to Signal K administrators. Leave empty for no PIN.',
-        default: ''
-      }
+      warnUnplugged: {
+        type: 'boolean',
+        title: 'Warn when a backup disk is unplugged',
+        default: true
+      },
+      resetPin: {
+        type: 'boolean',
+        title: 'Forgot the PIN? Tick this and save to remove it',
+        description: 'The PIN is set on the AutoDisk Clone Pro page, under Security.',
+        default: false
+      },
+      pinHash: { type: 'string', default: '' }
     }
   }
 
-  plugin.uiSchema = { pin: { 'ui:widget': 'password' } }
+  plugin.uiSchema = { pinHash: { 'ui:widget': 'hidden' } }
+
+  const saveOptions = (changes) => new Promise((resolve, reject) => {
+    options = { ...options, ...changes }
+    if (!app.savePluginOptions) return resolve()
+    app.savePluginOptions(options, (err) => (err ? reject(err) : resolve()))
+  })
 
   // Signal K only lets a logged in administrator reach these routes.
   plugin.registerWithRouter = (router) => {
@@ -383,7 +453,10 @@ module.exports = (app, deps = {}) => {
         smartBusy,
         ledger,
         telegram: f.telegram,
-        pinRequired: Boolean(pin)
+        pinRequired: Boolean(pinHash),
+        warnUnplugged,
+        unplugged: [...unplugged.values()],
+        speed: readJson(path.join(stateDir, 'speed.json'), {})
       })
     })
     router.get('/log', (req, res) => {
@@ -429,6 +502,34 @@ module.exports = (app, deps = {}) => {
       helperCall(res, ['telegram-set', JSON.stringify(allowed)])
     })
     action('/telegram-test', (req, res) => helperCall(res, ['telegram-test']))
+    action('/speedtest', (req, res) => {
+      const { id } = req.body || {}
+      if (typeof id !== 'string') return res.status(400).json({ error: 'id is needed' })
+      helperAnswer(res, ['speedtest', id], 400000)
+    })
+    action('/unplug-ok', (req, res) => {
+      unplugged.clear()
+      publishUnplugged()
+      res.json({ ok: true })
+    })
+    action('/security', async (req, res) => {
+      const body = req.body || {}
+      const changes = {}
+      if ('pin' in body) {
+        const pin = String(body.pin || '').trim()
+        if (pin && !/^\S{4,32}$/.test(pin)) return res.status(400).json({ error: 'A PIN has 4 to 32 characters, without spaces' })
+        changes.pinHash = pin ? hashPin(pin) : ''
+      }
+      if ('warnUnplugged' in body) changes.warnUnplugged = body.warnUnplugged === true
+      try {
+        await saveOptions(changes)
+      } catch (e) {
+        return res.status(500).json({ error: 'Could not save: ' + e.message })
+      }
+      if ('pinHash' in changes) pinHash = changes.pinHash
+      if ('warnUnplugged' in changes) warnUnplugged = changes.warnUnplugged
+      res.json({ ok: true })
+    })
     // The guided Telegram setup: these answer with what the helper printed.
     const helperAnswer = async (res, args, timeout) => {
       const r = await run('sudo', ['-n', helper, ...args], timeout)
@@ -459,10 +560,17 @@ module.exports = (app, deps = {}) => {
     })
   }
 
-  plugin.start = (options) => {
-    maxDays = Math.max(0, Number(options && options.maxDays) || 0)
-    if (!(options && 'maxDays' in options)) maxDays = 14
-    pin = String((options && options.pin) || '').trim()
+  plugin.start = (opts) => {
+    options = { ...(opts || {}) }
+    maxDays = 'maxDays' in options ? Math.max(0, Number(options.maxDays) || 0) : 14
+    pinHash = String(options.pinHash || '')
+    warnUnplugged = options.warnUnplugged !== false
+    if (options.resetPin) {
+      pinHash = ''
+      saveOptions({ pinHash: '', resetPin: false }).catch(() => {})
+    }
+    backupsHere = null
+    missingOnce.clear()
     pinFails = 0
     pinLockedUntil = 0
     for (const k of Object.keys(lastSent)) delete lastSent[k]
@@ -487,3 +595,5 @@ module.exports.assessHealth = assessHealth
 module.exports.ledgerDisks = ledgerDisks
 module.exports.diskId = diskId
 module.exports.describeExclude = describeExclude
+module.exports.hashPin = hashPin
+module.exports.pinMatches = pinMatches

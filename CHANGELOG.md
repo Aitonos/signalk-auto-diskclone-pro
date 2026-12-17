@@ -14,6 +14,13 @@
 - The next clone shows which disk it will go to.
 - Folders not to copy can be chosen from a list sorted by size; folders the copy needs to start are refused.
 - Guided Telegram setup: BotFather, token checked with Telegram, chat found by pressing Start.
+- Now called AutoDisk Clone Pro.
+- The page in six numbered sections that fold away, only 1. Now open, each with a one-line summary; long explanations behind a title with an info button.
+- 1. Now shows the system disk with its health and space, the backup disks with theirs, and the last and next clone.
+- A warning, and a Telegram message, when a backup disk is unplugged; a disk that drops for a moment does not count.
+- A speed test for every disk connected (USB speed, read speed, and write speed for backup disks), with a verdict, and a guide to choosing a backup disk.
+- A PIN set from the page, kept as a hash, and a way to remove it from the plugin settings if forgotten.
+- History of backups and of disks together; the folder chooser shows files too, and excluded folders that hold others link to their contents.
 
 ## 0.1.0
 

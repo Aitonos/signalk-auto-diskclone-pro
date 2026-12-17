@@ -104,3 +104,12 @@ dialog#foldersDialog { max-width: 620px; width: 95vw; }
 .info[open] > summary::after { background: var(--accent); color: #fff; }
 .info > p { background: #12283a; border-left: 4px solid var(--accent); padding: 8px 12px; border-radius: 6px;
             font-size: 14px; margin: 6px 0 0; color: var(--text); }
+.alarm { background: #3a1616; border-left: 4px solid var(--bad); padding: 10px 12px; border-radius: 6px; margin: 0 0 10px; }
+.alarm button { margin: 6px 0 0; padding: 5px 12px; }
+.backup { margin: 0 0 10px; }
+.tips .info { margin: 4px 0; }
+.infobody { background: #12283a; border-left: 4px solid var(--accent); padding: 8px 12px; border-radius: 6px;
+            font-size: 14px; margin: 6px 0 0; color: var(--text); }
+.infobody p { margin: 4px 0; }
+.facts.small { font-size: 13px; }
+#excludesNote a { cursor: pointer; }

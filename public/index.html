@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Disk Clone</title>
+  <title>AutoDisk Clone Pro</title>
   <link rel="icon" href="icon.png">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <header>
     <img src="icon.png" alt="" width="36" height="36">
-    <h1>Disk Clone</h1>
+    <h1>AutoDisk Clone Pro</h1>
     <span id="badge" class="badge"></span>
     <a class="back" href="/admin/#/webapps">Back to Signal K</a>
   </header>
@@ -29,18 +29,18 @@
 
     <details id="now" class="card section" open>
       <summary><h2>1. Now</h2><span class="sum" id="sumNow"></span></summary>
+      <div id="unplugged" class="alarm" hidden></div>
       <dl class="facts">
         <dt>System runs from</dt><dd id="systemDisk">–</dd>
+        <dt id="backupsTitle">Backs up to</dt><dd id="backupDisks">–</dd>
       </dl>
+      <p id="turns" class="hint"></p>
       <div id="idle">
         <dl class="facts">
           <dt>Last clone</dt><dd id="lastClone">–</dd>
           <dt>Next clone</dt><dd id="nextClone">–</dd>
         </dl>
         <button id="cloneNow">Clone now</button>
-        <details class="info"><summary>A spare disk, ready to swap in</summary><p>Makes a full, bootable copy of this computer on the backup disk. If this computer's disk fails, swap in the backup disk and it starts just as before. Signal K keeps working while it copies, and stops for a couple of minutes at the end, so nothing changes while the last files are copied. Then it starts again by itself.</p></details>
-        <details class="info"><summary>Minutes, not hours, after the first copy</summary><p>The first copy to a disk is complete and slow: an hour or more. After that, only what changed since the last copy is copied, which usually takes a few minutes.</p></details>
-        <details class="info"><summary>Every copy is checked</summary><p>Each file is checked as it is copied. At the end, the copy's file system is checked, and its start-up files must point at the backup disk itself, so it can start on its own. A copy that fails these checks is reported as failed.</p></details>
       </div>
       <div id="running" hidden>
         <ol id="steps" class="steps"></ol>
@@ -51,31 +51,34 @@
         </dl>
         <button id="cancel" class="danger">Stop the copy</button>
       </div>
+      <h3>Infotips</h3>
+      <div class="tips">
+        <details class="info"><summary>– A spare disk, ready to swap in</summary><p>Makes a full, bootable copy of this computer on the backup disk. If this computer's disk fails, swap in the backup disk and it starts just as before. Signal K keeps working while it copies, and stops for a couple of minutes at the end, so nothing changes while the last files are copied. Then it starts again by itself.</p></details>
+        <details class="info"><summary>– Minutes, not hours, after the first copy</summary><p>The first copy to a disk is complete and slow: an hour or more. After that, only what changed since the last copy is copied, which usually takes a few minutes.</p></details>
+        <details class="info"><summary>– Every copy is checked</summary><p>Each file is checked as it is copied. At the end, the copy's file system is checked, and its start-up files must point at the backup disk itself, so it can start on its own. A copy that fails these checks is reported as failed.</p></details>
+      </div>
     </details>
 
     <details class="card section">
-      <summary><h2>2. <span id="disksTitle">Backup disks</span></h2><span class="sum" id="sumDisks"></span></summary>
-      <p id="turns" class="hint"></p>
-      <details class="info"><summary>Best practice: two disks, plus one far away</summary><p>Use two external disks that take turns, so a copy that goes wrong never leaves you without a good one. For full peace of mind, keep a third one, even an old one, away from this computer, at home or elsewhere on the boat, in case of flooding or an electrical fault. Every few weeks, bring it back and plug it in: the next copy goes to it by itself and brings it up to date.</p></details>
-      <div id="backupDisks"></div>
-      <h3>Other disks connected</h3>
+      <summary><h2>2. Add a backup disk</h2><span class="sum" id="sumAdd"></span></summary>
+      <h3>Disks connected now</h3>
       <div id="otherDisks"></div>
-      <h3>Other disks connected before</h3>
-      <div id="beforeDisks"></div>
+      <h3>Infotips</h3>
+      <div class="tips">
+        <details class="info"><summary>– Best practice: two disks, plus one far away</summary><p>Use two external disks that take turns, so a copy that goes wrong never leaves you without a good one. For full peace of mind, keep a third one, even an old one, away from this computer, at home or elsewhere on the boat, in case of flooding or an electrical fault. Every few weeks, bring it back and plug it in: the next copy goes to it by itself and brings it up to date.</p></details>
+        <details class="info"><summary>– Choosing a backup disk</summary><div class="infobody">
+          <p><b>An SSD, not a flash drive.</b> An SSD in a USB enclosure, or a USB SSD from a known brand. Cheap USB flash drives write slowly, get hot and wear out.</p>
+          <p><b>USB 3 all the way.</b> USB 3.0 or newer (also sold as USB 3.2 Gen 1, 5 Gbit/s): the disk, its enclosure and its cable, plugged into a blue USB 3 port. On USB 2 the same copy takes ten times longer.</p>
+          <p><b>Speed.</b> At least 100 MB/s reading and 50 MB/s writing. A good SSD reaches 300 MB/s or more. Every disk connected here is tested, and the result shows next to it.</p>
+          <p><b>Size.</b> At least as big as this computer's disk, so the copy always fits.</p>
+          <p><b>Power and motion.</b> On a Raspberry Pi 5 the USB ports share 1.6 A: an SSD is fine, a spinning hard disk is not, and spinning disks don't like a boat's motion anyway.</p>
+          <p><b>Label it.</b> Stick the name you give it here on the disk.</p>
+        </div></details>
+      </div>
     </details>
 
     <details class="card section">
-      <summary><h2>3. Disk health and space</h2><span class="sum" id="sumHealth"></span></summary>
-      <h3>Health</h3>
-      <div id="health"></div>
-      <button id="readSmart" class="secondary">Read again</button>
-      <details class="info"><summary>Know a disk is failing before it fails</summary><p>The disks' own health readings (SMART), read once a day. NVMe disks also report how worn they are. A disk that reports problems raises a Signal K warning. Many USB enclosures don't pass these readings on; the page then says so.</p></details>
-      <h3>Space</h3>
-      <div id="space"></div>
-    </details>
-
-    <details class="card section">
-      <summary><h2>4. When and what to copy</h2><span class="sum" id="sumSchedule"></span></summary>
+      <summary><h2>3. When and what to copy</h2><span class="sum" id="sumSchedule"></span></summary>
       <h3>Schedule</h3>
       <label class="row"><input type="checkbox" id="schedEnabled"> Copy automatically</label>
       <div id="schedDays" class="days"></div>
@@ -93,8 +96,8 @@
     </details>
 
     <details class="card section">
-      <summary><h2>5. Telegram messages</h2><span class="sum" id="sumTelegram"></span></summary>
-      <details class="info"><summary>Your backups, on your phone</summary><p>A message after each backup: how long it took, how big the copy is and how much space is left on the disk. And on the 1st of each month, a report of every backup disk and how recent its copy is.</p></details>
+      <summary><h2>4. Telegram messages</h2><span class="sum" id="sumTelegram"></span></summary>
+      <details class="info"><summary>Your backups, on your phone</summary><p>A message after each backup: how long it took, how big the copy is and how much space is left on the disk. On the 1st of each month, a report of every backup disk and how recent its copy is. And an alarm when a backup disk is unplugged.</p></details>
       <label class="row"><input type="radio" name="tgSource" value="off"> Off</label>
       <label class="row" id="tgAlertCenterRow"><input type="radio" name="tgSource" value="alert-center"> Same Telegram bot as Alert Center <select id="tgNotifier"></select></label>
       <label class="row"><input type="radio" name="tgSource" value="own"> Its own Telegram bot</label>
@@ -106,7 +109,7 @@
             <input id="tgToken" type="password" autocomplete="off" spellcheck="false" placeholder="123456789:AAEhBOw…">
             <button type="button" id="tgCheckToken">Check and save</button>
             <div id="tgTokenStatus" class="status"></div></li>
-          <li><b>Connect your phone.</b> Open your bot and press <b>Start</b>. Disk Clone finds your chat and sends you a message.
+          <li><b>Connect your phone.</b> Open your bot and press <b>Start</b>. AutoDisk Clone Pro finds your chat and sends you a message.
             <a id="tgOpenBot" class="linkbutton" target="_blank" rel="noopener" hidden></a>
             <button type="button" id="tgDetect" class="secondary">Find my chat again</button>
             <div id="tgChatStatus" class="status"></div></li>
@@ -121,25 +124,39 @@
       </div>
       <label class="row"><input type="checkbox" id="tgEachCopy"> After each backup</label>
       <label class="row"><input type="checkbox" id="tgMonthly"> Monthly report, on the 1st at 09:00</label>
-      <p id="tgNote" class="hint"></p>
+      <details class="info" id="tgNoteBox"><summary>No double messages</summary><p id="tgNote"></p></details>
       <button id="saveTelegram">Save</button>
       <button id="testTelegram" class="secondary">Send a test message</button>
     </details>
 
     <details class="card section">
-      <summary><h2>6. Every disk this computer has copied to</h2><span class="sum" id="sumLedger"></span></summary>
-      <details class="info"><summary>Never lose track of a copy</summary><p>A permanent record. A disk stays on it after it is removed from the backup disks, so you can always tell which disk may still hold an older copy, even one you forgot about. It can't be edited from this page, and the file on this computer only takes new lines.</p></details>
-      <table>
-        <thead><tr><th>Disk</th><th>Copies</th><th>Last copy</th><th>Now</th></tr></thead>
-        <tbody id="ledger"></tbody>
-      </table>
+      <summary><h2>5. Security</h2><span class="sum" id="sumSecurity"></span></summary>
+      <h3>PIN</h3>
+      <p id="pinState"></p>
+      <div class="row">
+        <input id="newPin" type="password" autocomplete="new-password" placeholder="new PIN, 4 or more characters">
+        <button id="setPin">Set PIN</button>
+        <button id="removePin" class="secondary">Remove PIN</button>
+      </div>
+      <details class="info"><summary>What the PIN protects</summary><p>With a PIN, nothing can be started, stopped or changed on this page without it, even by someone logged in to Signal K. Looking stays open. After five wrong tries it waits five minutes. Forgot it? In Signal K, Server → Plugin Config → AutoDisk Clone Pro, tick "Forgot the PIN?" and save.</p></details>
+      <h3>Unplugged disks</h3>
+      <label class="row"><input type="checkbox" id="warnUnplugged"> Warn when a backup disk is unplugged</label>
+      <details class="info"><summary>Why this matters</summary><p>A USB disk is much easier to take away than the whole computer, and it holds a full copy of it: settings, passwords and keys. When a backup disk is unplugged, a Signal K warning goes out, and a Telegram message if Telegram is on, so you know at once whether it was you. A disk that drops for a moment and comes back does not count.</p></details>
+      <details class="info"><summary>Why the copies are not encrypted</summary><p>A copy has to start on its own when you swap it in, with nobody there to type a password, so it cannot be encrypted. Treat a backup disk like the computer itself: keep it fastened or locked away, and if one goes missing, change the passwords and keys it holds (Wi-Fi, Signal K users, Telegram bot tokens).</p></details>
     </details>
 
     <details class="card section">
-      <summary><h2>7. History and log</h2><span class="sum" id="sumHistory"></span></summary>
+      <summary><h2>6. History</h2><span class="sum" id="sumHistory"></span></summary>
+      <h3>Backups</h3>
       <table>
         <thead><tr><th>Started</th><th>Disk</th><th>Took</th><th>Result</th></tr></thead>
         <tbody id="history"></tbody>
+      </table>
+      <h3>Disks</h3>
+      <details class="info"><summary>A record of every disk used</summary><p>Every disk that has been a backup disk stays on this list for good, also after it is removed, so you can always tell which disk may still hold an older copy, even one you forgot about. Disks only connected for a while are listed too. Backup disks can't be taken off from this page, and the file on this computer only takes new lines.</p></details>
+      <table>
+        <thead><tr><th>Disk</th><th>Copies</th><th>Last copy</th><th>Now</th></tr></thead>
+        <tbody id="diskHistory"></tbody>
       </table>
       <h3>Log of the last clone</h3>
       <button id="showLog" class="secondary">Show log</button>
@@ -163,8 +180,8 @@
 
   <dialog id="foldersDialog">
     <form method="dialog">
-      <h2>Folders not to copy</h2>
-      <p class="hint">Biggest first. Open a folder to look inside it. Leave out only what you can do without after a disk failure, such as caches, downloads or old recordings. Folders the copy needs to start cannot be chosen.</p>
+      <h2>Folders and files not to copy</h2>
+      <p class="hint">Biggest first. Open a folder to look inside it. Leave out only what you can do without after a disk failure, such as caches, downloads or old recordings. What the copy needs to start cannot be chosen.</p>
       <div id="folderPath" class="crumbs"></div>
       <div id="folderList" class="folders"></div>
       <div class="buttons">

@@ -73,6 +73,7 @@ const setup = (options) => {
   fs.writeFileSync(path.join(dir, 'history.json'), JSON.stringify([{ result: 'ok', endedAt: '2026-12-20T03:42:00+00:00' }]))
   fs.writeFileSync(path.join(dir, 'disks.json'), JSON.stringify({ 'serial:AAA': { lastOk: '2026-12-20T03:42:00+00:00' } }))
   const calls = []
+  const flags = {}
   const lsblk = {
     blockdevices: [
       { name: 'nvme0n1', path: '/dev/nvme0n1', type: 'disk', size: 256e9, serial: 'BOOT', mountpoints: [null], children: [{ mountpoints: ['/'] }] },
@@ -84,9 +85,12 @@ const setup = (options) => {
     calls.push([file, ...args])
     if (file === 'findmnt') return { code: 0, stdout: '/dev/nvme0n1p2\n', stderr: '' }
     if (file === 'lsblk' && args[0] === '-n') return { code: 0, stdout: 'nvme0n1\n', stderr: '' }
-    if (file === 'lsblk') return { code: 0, stdout: JSON.stringify(lsblk), stderr: '' }
+    if (file === 'lsblk') {
+      const shown = { blockdevices: lsblk.blockdevices.filter((d) => !(flags.plugin && flags.plugin.hideAAA && d.serial === 'AAA')) }
+      return { code: 0, stdout: JSON.stringify(shown), stderr: '' }
+    }
     if (file === 'systemctl') return { code: 0, stdout: 'Sun 2026-12-27 04:30:00 CET\n', stderr: '' }
-    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '4\n', stderr: '' }
+    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '5\n', stderr: '' }
     if (file === 'sudo' && args[2] === 'set' && args[3].includes('"time":"4:30"')) return { code: 3, stdout: '', stderr: 'schedule.time must be HH:MM' }
     return { code: 0, stdout: '', stderr: '' }
   }
@@ -96,6 +100,7 @@ const setup = (options) => {
   const every = (fn) => { ticks.push(fn); return null }
   const plugin = makePlugin(app, { run, now: () => NOW, stateDir: dir, configFile, helper: __filename, every, dataDir: path.join(dir, 'data') })
   plugin.ticks = ticks
+  flags.plugin = plugin
   if (options) plugin.start(options)
   return { plugin, calls, messages, dir, routes: routerFor(plugin) }
 }
@@ -187,7 +192,7 @@ test('only the Telegram settings the page may change are passed on', async () =>
 })
 
 test('with a PIN, actions need it, looking does not, and wrong tries lock it for a while', async () => {
-  const { plugin, routes, calls } = setup({ maxDays: 14, pin: '4321' })
+  const { plugin, routes, calls } = setup({ maxDays: 14, pinHash: makePlugin.hashPin('4321') })
   assert.strictEqual((await call(routes['GET /state'])).data.pinRequired, true)
   const before = calls.length
   const none = await call(routes['POST /clone'], {})
@@ -242,4 +247,40 @@ test('folder sizes and the Telegram setup pass the helper answer on', async () =
   assert.deepStrictEqual(calls.at(-1), ['sudo', '-n', __filename, 'telegram-token', '123:abc'])
   await call(routes['POST /telegram-detect'], {})
   assert.deepStrictEqual(calls.at(-1), ['sudo', '-n', __filename, 'telegram-detect'])
+})
+
+test('the PIN is kept as a hash, set and removed from the page', async () => {
+  const stored = makePlugin.hashPin('2468')
+  assert.ok(!stored.includes('2468'))
+  assert.ok(makePlugin.pinMatches('2468', stored))
+  assert.ok(!makePlugin.pinMatches('2469', stored))
+  const { plugin, routes } = setup({ maxDays: 14 })
+  assert.strictEqual((await call(routes['POST /security'], { pin: '12' })).code, 400)
+  assert.strictEqual((await call(routes['POST /security'], { pin: '1357' })).code, 200)
+  assert.strictEqual((await call(routes['POST /clone'], {})).code, 403)
+  assert.strictEqual((await call(routes['POST /security'], { pin: '' }, { 'x-disk-clone-pin': '1357' })).code, 200)
+  assert.strictEqual((await call(routes['POST /clone'], {})).code, 200)
+  plugin.stop()
+})
+
+test('a backup disk missing two looks in a row raises the unplugged warning', async () => {
+  const { plugin, messages, calls, dir } = setup({ maxDays: 14 })
+  const tick = plugin.ticks.at(-1)
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20))
+  await settle()
+  // take serial:AAA away
+  const lsblkFile = path.join(dir, 'gone')
+  fs.writeFileSync(lsblkFile, '1')
+  plugin.hideAAA = true
+  tick(); await settle()
+  const unplugWarnings = () => messages.filter((m) => m.updates[0].values[0].path === 'notifications.backupDiskUnplugged')
+  assert.strictEqual(unplugWarnings().length, 0, 'one missing look is not enough')
+  tick(); await settle()
+  assert.strictEqual(unplugWarnings().at(-1).updates[0].values[0].value.state, 'warn')
+  assert.match(unplugWarnings().at(-1).updates[0].values[0].value.message, /Disk 1/)
+  assert.ok(calls.some((c) => c[3] === 'unplugged' && c[4] === 'serial:AAA'))
+  plugin.hideAAA = false
+  tick(); await settle()
+  assert.strictEqual(unplugWarnings().at(-1).updates[0].values[0].value.state, 'normal')
+  plugin.stop()
 })

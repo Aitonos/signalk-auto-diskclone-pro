@@ -21,6 +21,7 @@ button:disabled { opacity: .45; cursor: default; }
 .badge.warn { background: var(--warn); color: #111; }
 .badge.bad { background: var(--bad); }
 .badge.run { background: var(--accent); }
+.tip { background: #12283a; border-left: 4px solid var(--accent); padding: 10px 12px; border-radius: 6px; font-size: 14px; }
 .banner { background: #3a2f12; border-left: 4px solid var(--warn); padding: 10px 12px; border-radius: 6px; }
 .facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0 0 6px; }
 .facts dt { color: var(--dim); }

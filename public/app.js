@@ -114,10 +114,10 @@
     const config = state.config || { disks: [] }
     const connected = new Map(state.disks.map((d) => [d.id, d]))
     const backups = config.disks || []
-    $('turns').textContent = backups.length === 2
-      ? 'The two disks take turns: each clone goes to the connected disk with the older copy, so there are always two copies. If only one is connected, it gets the clone.'
+    $('turns').textContent = backups.length >= 2
+      ? 'The disks take turns: each copy goes to the connected disk whose copy is the oldest. A disk that is not connected is simply left for later.'
       : backups.length === 1
-        ? 'Every clone goes to this disk. Add a second disk to keep two copies that take turns.'
+        ? 'Every copy goes to this disk.'
         : 'No backup disk yet. Connect a USB disk at least as big as what this computer uses, and choose it below.'
     $('backupDisks').innerHTML = backups.map((d) => {
       const st = state.diskState[d.id] || {}
@@ -126,6 +126,7 @@
         <div class="title">${esc(d.name)} · ${esc(d.model || 'disk')} · ${esc(size(d.size))}</div>
         <div class="meta">${here ? 'Connected as ' + esc(here.path) : 'Not connected'}</div>
         <div class="meta">Last good clone: ${st.lastOk ? esc(when(st.lastOk)) + ' (' + esc(ago(st.lastOk)) + ')' : 'none yet'}${st.lastResult && st.lastResult !== 'ok' ? ' · last try: <span class="result-' + esc(st.lastResult) + '">' + esc(st.lastResult) + '</span>' : ''}</div>
+        <button class="secondary" data-rename="${esc(d.id)}">Rename</button>
         <button class="secondary" data-forget="${esc(d.id)}">Stop using this disk</button>
       </div>`
     }).join('') || '<p class="hint">None.</p>'
@@ -133,9 +134,10 @@
     $('otherDisks').innerHTML = others.map((d) => `<div class="disk">
         <div class="title">${esc(d.model || d.name)} · ${esc(size(d.size))}</div>
         <div class="meta">${esc(d.path)}${d.tran ? ' · ' + esc(d.tran.toUpperCase()) : ''}${d.mounted ? ' · mounted: unmount it before using it' : ''}</div>
-        ${backups.length < 2 && d.id ? `<button data-prepare="${esc(d.id)}" ${d.mounted || state.setup !== 'ok' || (state.status || {}).state === 'running' ? 'disabled' : ''}>Use as backup disk</button>` : ''}
+        ${backups.length < 3 && d.id ? `<button data-prepare="${esc(d.id)}" ${d.mounted || state.setup !== 'ok' || (state.status || {}).state === 'running' ? 'disabled' : ''}>Use as backup disk</button>` : ''}
       </div>`).join('') || '<p class="hint">None.</p>'
     for (const b of document.querySelectorAll('[data-forget]')) b.onclick = () => forget(b.dataset.forget)
+    for (const b of document.querySelectorAll('[data-rename]')) b.onclick = () => rename(b.dataset.rename)
     for (const b of document.querySelectorAll('[data-prepare]')) b.onclick = () => openPrepare(b.dataset.prepare)
   }
 
@@ -236,6 +238,14 @@
   function forget (id) {
     const d = state.config.disks.find((x) => x.id === id)
     act('/forget', { id }, `Stop using ${d ? d.name : 'this disk'} for backups? The copy on it is not erased.`)
+  }
+
+  function rename (id) {
+    const d = state.config.disks.find((x) => x.id === id)
+    if (!d) return
+    const name = prompt('A name for this disk, for example the one on a label stuck on it:', d.name)
+    if (name === null || !name.trim() || name.trim() === d.name) return
+    act('/rename', { id, name: name.trim() })
   }
 
   function openPrepare (id) {

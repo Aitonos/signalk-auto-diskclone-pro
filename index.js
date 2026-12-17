@@ -11,7 +11,7 @@ const { execFile } = require('child_process')
 
 const ID = 'signalk-disk-clone'
 const HELPER = '/usr/local/sbin/signalk-disk-clone-helper'
-const HELPER_VERSION = 1
+const HELPER_VERSION = 2
 const CONFIG_FILE = '/etc/signalk-disk-clone/config.json'
 const STATE_DIR = '/var/lib/signalk-disk-clone'
 const NOTIFICATION = 'notifications.diskClone'
@@ -221,6 +221,11 @@ module.exports = (app, deps = {}) => {
       const { id } = req.body || {}
       if (typeof id !== 'string') return res.status(400).json({ error: 'id is needed' })
       helperCall(res, ['forget', id])
+    })
+    router.post('/rename', (req, res) => {
+      const { id, name } = req.body || {}
+      if (typeof id !== 'string' || typeof name !== 'string') return res.status(400).json({ error: 'id and name are needed' })
+      helperCall(res, ['rename', id, name])
     })
     router.post('/settings', (req, res) => {
       const body = req.body || {}

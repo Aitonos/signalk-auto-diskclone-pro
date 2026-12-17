@@ -1,13 +1,15 @@
 # Disk Clone
 
-A bootable copy of the computer that runs Signal K, made on a schedule to a USB disk. If the system disk or SD card dies at sea, swap in the backup disk and boot from it.
+A full, bootable copy of the computer that runs Signal K, made on a schedule to a USB disk. If the system disk or SD card fails at sea, swap in the backup disk and it starts just as before.
 
-Use one backup disk, or two that take turns: each clone goes to the disk with the older copy, so a clone that goes wrong never leaves you without a good one. If only one of the two is connected, it gets the clone.
+Use one backup disk, or up to three that take turns: each copy goes to the connected disk whose copy is the oldest. A disk that is not connected is simply left for later. Each disk can have a name, for example the one on a label stuck on it.
+
+**Best practice:** two external disks that take turns, so a copy that goes wrong never leaves you without a good one. For full peace of mind, a third one, even an old one, kept away from the computer, at home or elsewhere on the boat, in case of flooding or an electrical fault. Bring it back and plug it in now and then: it gets the next copy, because its copy is the oldest.
 
 ## What the page shows
 
 - **Now:** the last clone and the next one. While a clone runs, each step, how long it has taken and what it is copying.
-- **Backup disks:** each disk, whether it is connected and its last good clone. Other connected disks can be made backup disks from here.
+- **Backup disks:** each disk with its name, whether it is connected and its last good copy. Disks can be renamed, and other connected disks can be made backup disks from here.
 - **Space:** how much this computer uses, and the space used and free on each backup disk after its last clone.
 - **Schedule:** the days and the time, or off.
 - **Options:** folders not to copy (caches that rebuild themselves), whether to also stop Docker apps such as Home Assistant for the last minutes, and whether to wait while the autopilot is steering.

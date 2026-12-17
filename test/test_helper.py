@@ -44,6 +44,28 @@ class ChooseDisk(unittest.TestCase):
         self.assertEqual(helper.choose_disk([A, B], {'serial:AAA', 'serial:BBB'}, state), A)
 
 
+class Names(unittest.TestCase):
+    def test_new_disks_get_the_first_free_number(self):
+        self.assertEqual(helper.next_name([]), 'Disk 1')
+        self.assertEqual(helper.next_name([{'name': 'Blue Samsung'}, {'name': 'Disk 1'}]), 'Disk 2')
+        self.assertEqual(helper.next_name([{'name': 'Disk 2'}]), 'Disk 1')
+
+    def test_names(self):
+        self.assertEqual(helper.check_name('  Blue Samsung (home)  '), 'Blue Samsung (home)')
+        self.assertEqual(helper.check_name('Disco de casa ñ'), 'Disco de casa ñ')
+        for bad in ['', '   ', 'x' * 41, 'a"b', '<b>', 'two\nlines', 5]:
+            with self.subTest(bad=bad), self.assertRaises(helper.Refused):
+                helper.check_name(bad)
+
+    def test_a_third_disk_kept_away_is_skipped_until_it_is_back(self):
+        c = {'id': 'serial:CCC', 'name': 'At home'}
+        state = {'serial:AAA': {'lastOk': '2026-12-13T03:40:00+00:00'},
+                 'serial:BBB': {'lastOk': '2026-12-06T03:40:00+00:00'},
+                 'serial:CCC': {'lastOk': '2026-09-01T03:40:00+00:00'}}
+        self.assertEqual(helper.choose_disk([A, B, c], {'serial:AAA', 'serial:BBB'}, state), B)
+        self.assertEqual(helper.choose_disk([A, B, c], {'serial:AAA', 'serial:BBB', 'serial:CCC'}, state), c)
+
+
 class DiskId(unittest.TestCase):
     def test_serial_first(self):
         self.assertEqual(helper.disk_id({'serial': 'DD56', 'ptuuid': '67fcd33b'}), 'serial:DD56')

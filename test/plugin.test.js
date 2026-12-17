@@ -86,7 +86,7 @@ const setup = () => {
     if (file === 'lsblk' && args[0] === '-n') return { code: 0, stdout: 'nvme0n1\n', stderr: '' }
     if (file === 'lsblk') return { code: 0, stdout: JSON.stringify(lsblk), stderr: '' }
     if (file === 'systemctl') return { code: 0, stdout: 'Sun 2026-12-27 04:30:00 CET\n', stderr: '' }
-    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '1\n', stderr: '' }
+    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '2\n', stderr: '' }
     if (file === 'sudo' && args[2] === 'set' && args[3].includes('"time":"4:30"')) return { code: 3, stdout: '', stderr: 'schedule.time must be HH:MM' }
     return { code: 0, stdout: '', stderr: '' }
   }
@@ -116,6 +116,8 @@ test('actions go to the helper through sudo, and its refusal comes back', async 
   await call(routes['POST /prepare'], { id: 'serial:CCC', path: '/dev/sdb' })
   assert.deepStrictEqual(calls.at(-1), ['sudo', '-n', __filename, 'prepare', 'serial:CCC', '/dev/sdb'])
   assert.strictEqual((await call(routes['POST /prepare'], { id: 5 })).code, 400)
+  await call(routes['POST /rename'], { id: 'serial:AAA', name: 'Blue Samsung' })
+  assert.deepStrictEqual(calls.at(-1), ['sudo', '-n', __filename, 'rename', 'serial:AAA', 'Blue Samsung'])
   const refused = await call(routes['POST /settings'], { schedule: { enabled: true, days: ['Sun'], time: '4:30' }, disks: [] })
   assert.strictEqual(refused.code, 400)
   assert.strictEqual(refused.data.error, 'schedule.time must be HH:MM')

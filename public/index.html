@@ -34,7 +34,7 @@
           <dt>Next clone</dt><dd id="nextClone">–</dd>
         </dl>
         <button id="cloneNow">Clone now</button>
-        <p class="hint">Makes a full copy of this computer on the backup disk. Signal K keeps working while it copies, and stops for a couple of minutes at the end, so nothing changes while the last files are copied. Then it starts again by itself.</p>
+        <p class="hint">Makes a full, bootable copy of this computer on the backup disk. If this computer's disk fails, swap in the backup disk and it starts just as before. Signal K keeps working while it copies, and stops for a couple of minutes at the end, so nothing changes while the last files are copied. Then it starts again by itself.</p>
       </div>
       <div id="running" hidden>
         <ol id="steps" class="steps"></ol>
@@ -50,6 +50,7 @@
     <section class="card">
       <h2>Backup disks</h2>
       <p id="turns" class="hint"></p>
+      <p class="tip"><b>Best practice:</b> use two external disks that take turns, so a copy that goes wrong never leaves you without a good one. For full peace of mind, keep a third one, even an old one, away from this computer, at home or elsewhere on the boat, in case of flooding or an electrical fault. Bring it back and plug it in now and then: it gets the next copy, because its copy is the oldest.</p>
       <div id="backupDisks"></div>
       <h3>Other disks connected</h3>
       <div id="otherDisks"></div>

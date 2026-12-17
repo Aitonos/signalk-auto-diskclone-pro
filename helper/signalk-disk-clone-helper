@@ -19,7 +19,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 # Raised whenever the plugin needs a newer helper; the page then asks to run install.sh again.
-HELPER_VERSION = 1
+HELPER_VERSION = 2
 
 CONFIG_DIR = '/etc/signalk-disk-clone'
 CONFIG_FILE = os.path.join(CONFIG_DIR, 'config.json')
@@ -36,7 +36,7 @@ TIMER = 'signalk-disk-clone.timer'
 TIMER_DROPIN = '/etc/systemd/system/signalk-disk-clone.timer.d/schedule.conf'
 SIGNALK_UNITS = ['signalk.socket', 'signalk.service']
 
-MAX_DISKS = 2
+MAX_DISKS = 3
 HISTORY_KEEP = 50
 DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 
@@ -106,6 +106,7 @@ def disk_id(device):
 
 ID_RE = re.compile(r'^(serial|ptuuid):[A-Za-z0-9_.\-]{1,64}$')
 DEV_RE = re.compile(r'^/dev/[a-z][a-z0-9]{1,15}$')
+NAME_RE = re.compile(r'^[^\x00-\x1f\x7f"<>\\]{1,40}$')
 TIME_RE = re.compile(r'^([01][0-9]|2[0-3]):[0-5][0-9]$')
 EXCLUDE_RE = re.compile(r'^/[A-Za-z0-9_.\-/ ]{1,200}$')
 
@@ -120,6 +121,21 @@ def check_dev(value):
     if not isinstance(value, str) or not DEV_RE.match(value):
         raise Refused('Not a disk device')
     return value
+
+
+def check_name(value):
+    if not isinstance(value, str) or not NAME_RE.match(value.strip()) or not value.strip():
+        raise Refused('A disk name is 1 to 40 characters, without quotes or angle brackets')
+    return value.strip()
+
+
+def next_name(disks):
+    """The first free 'Disk N' for a new backup disk."""
+    taken = {d.get('name') for d in disks}
+    n = 1
+    while f'Disk {n}' in taken:
+        n += 1
+    return f'Disk {n}'
 
 
 def check_settings(data):
@@ -453,8 +469,9 @@ def run_job():
             fresh = next((d for d in lsblk() if d.get('path') == device['path']), device)
             entry = {'id': disk_id(fresh) or disk['id'], 'serial': fresh.get('serial'),
                      'ptuuid': fresh.get('ptuuid'), 'model': fresh.get('model'), 'size': fresh.get('size'),
-                     'name': f"Disk {len(config['disks']) + 1}", 'addedAt': now_iso()}
+                     'addedAt': now_iso()}
             config = load_config()
+            entry['name'] = next_name(config['disks'])
             config['disks'] = [d for d in config['disks'] if d['id'] != entry['id']] + [entry]
             write_json(CONFIG_FILE, config)
             disk = {'id': entry['id'], 'name': entry['name'], 'model': entry['model'], 'size': entry['size']}
@@ -533,8 +550,20 @@ def cmd_forget(args):
     wanted = check_id(args[0])
     config = load_config()
     config['disks'] = [d for d in config['disks'] if d['id'] != wanted]
-    for i, d in enumerate(config['disks']):
-        d['name'] = f'Disk {i + 1}'
+    write_json(CONFIG_FILE, config)
+
+
+def cmd_rename(args):
+    if len(args) != 2:
+        raise Refused('usage: rename <disk id> <name>')
+    wanted, name = check_id(args[0]), check_name(args[1])
+    config = load_config()
+    disk = next((d for d in config['disks'] if d['id'] == wanted), None)
+    if not disk:
+        raise Refused('not a backup disk')
+    if any(d['name'] == name for d in config['disks'] if d['id'] != wanted):
+        raise Refused('another backup disk already has that name')
+    disk['name'] = name
     write_json(CONFIG_FILE, config)
 
 
@@ -593,7 +622,7 @@ def cmd_run(_args):
 
 COMMANDS = {
     'run': cmd_run, 'recover': cmd_recover, 'start': cmd_start, 'prepare': cmd_prepare,
-    'forget': cmd_forget, 'set': cmd_set, 'cancel': cmd_cancel, 'version': cmd_version,
+    'forget': cmd_forget, 'rename': cmd_rename, 'set': cmd_set, 'cancel': cmd_cancel, 'version': cmd_version,
 }
 
 

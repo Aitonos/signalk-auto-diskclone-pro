@@ -4,7 +4,7 @@ A full, bootable copy of the computer that runs Signal K, made on a schedule to 
 
 Use one backup disk, or up to three that take turns: each copy goes to the connected disk whose copy is the oldest. A disk that is not connected is simply left for later. Each disk can have a name, for example the one on a label stuck on it.
 
-**Best practice:** two external disks that take turns, so a copy that goes wrong never leaves you without a good one. For full peace of mind, a third one, even an old one, kept away from the computer, at home or elsewhere on the boat, in case of flooding or an electrical fault. Bring it back and plug it in now and then: it gets the next copy, because its copy is the oldest.
+**Best practice:** two external disks that take turns, so a copy that goes wrong never leaves you without a good one. For full peace of mind, a third one, even an old one, kept away from the computer, at home or elsewhere on the boat, in case of flooding or an electrical fault. Every few weeks, bring it back and plug it in: the next copy goes to it by itself and brings it up to date.
 
 ## What the page shows
 

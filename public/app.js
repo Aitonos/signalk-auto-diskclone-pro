@@ -114,6 +114,7 @@
     const config = state.config || { disks: [] }
     const connected = new Map(state.disks.map((d) => [d.id, d]))
     const backups = config.disks || []
+    const busy = (state.status || {}).state === 'running' && (state.status.disk || {}).id
     $('turns').textContent = backups.length >= 2
       ? 'The disks take turns: each copy goes to the connected disk whose copy is the oldest. A disk that is not connected is simply left for later.'
       : backups.length === 1
@@ -124,10 +125,10 @@
       const here = connected.get(d.id)
       return `<div class="disk">
         <div class="title">${esc(d.name)} · ${esc(d.model || 'disk')} · ${esc(size(d.size))}</div>
-        <div class="meta">${here ? 'Connected as ' + esc(here.path) : 'Not connected'}</div>
+        <div class="meta">${!here ? 'Not connected' : busy === d.id ? '<span class="warning">Copying now: don\'t unplug it</span>' : 'Connected · safe to unplug'}</div>
         <div class="meta">Last good clone: ${st.lastOk ? esc(when(st.lastOk)) + ' (' + esc(ago(st.lastOk)) + ')' : 'none yet'}${st.lastResult && st.lastResult !== 'ok' ? ' · last try: <span class="result-' + esc(st.lastResult) + '">' + esc(st.lastResult) + '</span>' : ''}</div>
         <button class="secondary" data-rename="${esc(d.id)}">Rename</button>
-        <button class="secondary" data-forget="${esc(d.id)}">Stop using this disk</button>
+        <button class="secondary" data-forget="${esc(d.id)}">Remove from backup disks</button>
       </div>`
     }).join('') || '<p class="hint">None.</p>'
     const others = state.disks.filter((d) => !d.backup)
@@ -237,7 +238,7 @@
 
   function forget (id) {
     const d = state.config.disks.find((x) => x.id === id)
-    act('/forget', { id }, `Stop using ${d ? d.name : 'this disk'} for backups? The copy on it is not erased.`)
+    act('/forget', { id }, `Remove ${d ? d.name : 'this disk'} from the backup disks? It gets no more copies. Nothing on it is erased, so the copy it has now still works.`)
   }
 
   function rename (id) {

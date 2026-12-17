@@ -86,7 +86,7 @@ const setup = (options) => {
     if (file === 'lsblk' && args[0] === '-n') return { code: 0, stdout: 'nvme0n1\n', stderr: '' }
     if (file === 'lsblk') return { code: 0, stdout: JSON.stringify(lsblk), stderr: '' }
     if (file === 'systemctl') return { code: 0, stdout: 'Sun 2026-12-27 04:30:00 CET\n', stderr: '' }
-    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '3\n', stderr: '' }
+    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '4\n', stderr: '' }
     if (file === 'sudo' && args[2] === 'set' && args[3].includes('"time":"4:30"')) return { code: 3, stdout: '', stderr: 'schedule.time must be HH:MM' }
     return { code: 0, stdout: '', stderr: '' }
   }
@@ -94,7 +94,7 @@ const setup = (options) => {
   const app = { handleMessage: (id, delta) => messages.push(delta), setPluginStatus () {} }
   const ticks = []
   const every = (fn) => { ticks.push(fn); return null }
-  const plugin = makePlugin(app, { run, now: () => NOW, stateDir: dir, configFile, helper: __filename, every })
+  const plugin = makePlugin(app, { run, now: () => NOW, stateDir: dir, configFile, helper: __filename, every, dataDir: path.join(dir, 'data') })
   plugin.ticks = ticks
   if (options) plugin.start(options)
   return { plugin, calls, messages, dir, routes: routerFor(plugin) }
@@ -204,4 +204,42 @@ test('SMART is read when its reading is a day old', () => {
   const { plugin, calls } = setup({ maxDays: 14 })
   assert.ok(calls.some((c) => c[0] === 'sudo' && c[3] === 'smart'))
   plugin.stop()
+})
+
+test('the state names the disk this computer runs from, and disks seen before', async () => {
+  const { routes, dir } = setup()
+  fs.mkdirSync(path.join(dir, 'data'))
+  fs.writeFileSync(path.join(dir, 'data', 'seen.json'), JSON.stringify({
+    'serial:OLD': { id: 'serial:OLD', model: 'Kingston', serial: 'OLD', lastSeen: '2026-11-01T10:00:00.000Z' },
+    'serial:BBB': { id: 'serial:BBB', model: 'Blue', serial: 'BBB', lastSeen: '2026-12-01T10:00:00.000Z' }
+  }))
+  const { data } = await call(routes['GET /state'])
+  assert.deepStrictEqual([data.system.model, data.system.serial], ['', 'BOOT'])
+  assert.deepStrictEqual(data.before.map((d) => d.id), ['serial:OLD'], 'a backup disk is not listed as a disk seen before')
+  assert.strictEqual(data.lastSeen['serial:BBB'], '2026-12-01T10:00:00.000Z')
+  assert.strictEqual(data.lastSeen['serial:AAA'], new Date(NOW).toISOString())
+  assert.strictEqual(data.origin, null)
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'seen.json'), 'utf8'))
+  assert.ok(saved['serial:CCC'], 'connected disks are remembered')
+})
+
+test('running from a backup copy is recognised', async () => {
+  const { routes, dir } = setup()
+  fs.writeFileSync(path.join(dir, 'origin.json'), JSON.stringify({ copiedAt: '2026-12-20T04:40:00+00:00', from: { model: 'NX-256' }, to: { id: 'serial:BOOT', name: 'Clon OPV4' } }))
+  const { data } = await call(routes['GET /state'])
+  assert.strictEqual(data.origin.to.name, 'Clon OPV4')
+})
+
+test('folder sizes and the Telegram setup pass the helper answer on', async () => {
+  const { routes, calls } = setup()
+  const r = await new Promise((resolve) => {
+    const res = { code: 200, status (c) { this.code = c; return this }, json (d) { resolve({ code: this.code, data: d }) } }
+    routes['GET /sizes']({ query: { path: '/home/pi' } }, res)
+  })
+  assert.strictEqual(r.code, 200)
+  assert.deepStrictEqual(calls.at(-1), ['sudo', '-n', __filename, 'sizes', '/home/pi'])
+  await call(routes['POST /telegram-token'], { token: ' 123:abc ' })
+  assert.deepStrictEqual(calls.at(-1), ['sudo', '-n', __filename, 'telegram-token', '123:abc'])
+  await call(routes['POST /telegram-detect'], {})
+  assert.deepStrictEqual(calls.at(-1), ['sudo', '-n', __filename, 'telegram-detect'])
 })

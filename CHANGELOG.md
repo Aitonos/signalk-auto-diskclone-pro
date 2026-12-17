@@ -8,6 +8,12 @@
 - A permanent record of every disk this computer has copied to, append only.
 - An optional PIN for every action on the page.
 - A "Back to Signal K" link, and the badge now reads "Your backup is up to date".
+- Every disk is shown with your name for it, its model, serial number and size, also in the history.
+- The page shows the disk this computer runs from, and a sticker when it runs from a backup copy: each copy now carries a note of when and from which disk it was made.
+- Disks connected before are listed, with when they were last connected; a backup disk that is away shows when it was last connected.
+- The next clone shows which disk it will go to.
+- Folders not to copy can be chosen from a list sorted by size; folders the copy needs to start are refused.
+- Guided Telegram setup: BotFather, token checked with Telegram, chat found by pressing Start.
 
 ## 0.1.0
 

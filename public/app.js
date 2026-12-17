@@ -43,6 +43,23 @@
     return h ? `${h} h ${m} min` : m ? `${m} min ${s % 60} s` : `${s} s`
   }
 
+  // Every disk is shown the same way: our name, then the hardware's name, serial number and size.
+  const serialOf = (d) => (d && (d.serial || (d.id && d.id.startsWith('serial:') ? d.id.slice(7) : ''))) || ''
+  const hardware = (d) => [d.model, serialOf(d) ? 'serial ' + serialOf(d) : '', d.size ? size(d.size) : '']
+    .filter(Boolean).join(' · ')
+  const label = (d, name) => d
+    ? `<b>${esc(name || d.name || d.model || 'disk')}</b> <span class="hint">${esc(hardware(d))}</span>`
+    : '–'
+  const backupName = (id) => ((state.config && state.config.disks) || []).find((d) => d.id === id)
+
+  // The disk the next copy goes to: the same rule as the helper.
+  function nextDisk () {
+    const here = new Set(state.disks.map((d) => d.id))
+    const ready = ((state.config && state.config.disks) || []).filter((d) => here.has(d.id))
+    ready.sort((a, b) => ((state.diskState[a.id] || {}).lastOk || '').localeCompare((state.diskState[b.id] || {}).lastOk || ''))
+    return ready[0] || null
+  }
+
   async function call (path, body) {
     const headers = body === undefined ? {} : { 'Content-Type': 'application/json' }
     const pin = sessionStorage.getItem(PIN_KEY)
@@ -90,7 +107,8 @@
     $('setup').hidden = state.setup === 'ok'
     $('setupWhy').textContent = why || ''
     $('setupCommand').textContent = state.setupCommand
-    for (const id of ['cloneNow', 'saveSchedule', 'saveOptions', 'saveTelegram', 'testTelegram', 'readSmart']) {
+    for (const id of ['cloneNow', 'saveSchedule', 'saveOptions', 'saveTelegram', 'testTelegram', 'readSmart',
+      'chooseFolders', 'tgCheckToken', 'tgDetect']) {
       $(id).disabled = state.setup !== 'ok'
     }
   }
@@ -100,18 +118,30 @@
     const running = s.state === 'running'
     $('idle').hidden = running
     $('running').hidden = !running
+    const sys = state.system
+    const origin = state.origin
+    $('systemDisk').innerHTML = sys
+      ? `${label(sys, sys.model)}${origin ? ' <span class="sticker">Origin: backup copy</span>' : ''}` +
+        (origin ? `<br><span class="hint">This disk is a backup copy made ${esc(when(origin.copiedAt))}${origin.from && origin.from.model ? ' from ' + esc(origin.from.model) + (origin.from.serial ? ' (serial ' + esc(origin.from.serial) + ')' : '') : ''}${origin.to && origin.to.name ? ', where it was called ' + esc(origin.to.name) : ''}.</span>` : '')
+      : '–'
     const last = state.history[0]
+    const lastDisk = last && last.disk ? { ...last.disk, ...(backupName(last.disk.id) || {}) } : null
     $('lastClone').innerHTML = last
-      ? `${esc(when(last.endedAt))} · <span class="result-${esc(last.result)}">${esc(last.result)}</span>${last.reason ? ' – ' + esc(last.reason) : ''}`
+      ? `${esc(when(last.endedAt))} · <span class="result-${esc(last.result)}">${esc(last.result)}</span>${last.reason ? ' – ' + esc(last.reason) : ''}` +
+        (lastDisk ? `<br>${label(lastDisk)}` : '')
       : 'none yet'
-    $('nextClone').textContent = state.config && state.config.schedule && state.config.schedule.enabled
-      ? (state.nextRun || 'scheduled') : 'not scheduled'
+    const scheduled = state.config && state.config.schedule && state.config.schedule.enabled
+    const next = nextDisk()
+    $('nextClone').innerHTML = (scheduled ? esc(state.nextRun || 'scheduled') : 'not scheduled') +
+      (state.config && state.config.disks.length
+        ? '<br>' + (next ? label(next) : '<span class="warning">no backup disk connected</span>')
+        : '')
     $('cloneNow').disabled = state.setup !== 'ok' || !(state.config && state.config.disks.length)
     if (running) {
       const at = STEPS.findIndex(([key]) => key === s.phase)
       $('steps').innerHTML = STEPS.map(([key, label], i) =>
         `<li class="${i < at ? 'done' : i === at ? 'current' : ''}">${esc(label)}</li>`).join('')
-      $('runDisk').textContent = s.disk ? `${s.disk.name || 'New disk'} (${s.disk.model || ''} ${size(s.disk.size)})` : '–'
+      $('runDisk').innerHTML = s.disk ? label(s.disk, s.disk.name || 'New disk') : '–'
       $('runTime').textContent = duration(s.startedAt, new Date().toISOString())
       $('runDetail').textContent = s.detail || '–'
     }
@@ -130,9 +160,10 @@
     $('backupDisks').innerHTML = backups.map((d) => {
       const st = state.diskState[d.id] || {}
       const here = connected.get(d.id)
+      const seenAt = (state.lastSeen || {})[d.id]
       return `<div class="disk">
-        <div class="title">${esc(d.name)} · ${esc(d.model || 'disk')} · ${esc(size(d.size))}</div>
-        <div class="meta">${!here ? 'Not connected' : busy === d.id ? '<span class="warning">Copying now: don\'t unplug it</span>' : 'Connected · safe to unplug'}</div>
+        <div class="title">${label(d)}</div>
+        <div class="meta">${!here ? 'Not connected' + (seenAt ? ' · last connected ' + esc(when(seenAt)) + ' (' + esc(ago(seenAt)) + ')' : '') : busy === d.id ? '<span class="warning">Copying now: don\'t unplug it</span>' : 'Connected · safe to unplug'}</div>
         <div class="meta">Last good clone: ${st.lastOk ? esc(when(st.lastOk)) + ' (' + esc(ago(st.lastOk)) + ')' : 'none yet'}${st.lastResult && st.lastResult !== 'ok' ? ' · last try: <span class="result-' + esc(st.lastResult) + '">' + esc(st.lastResult) + '</span>' : ''}</div>
         ${checkLine(st)}
         <button class="secondary" data-rename="${esc(d.id)}">Rename</button>
@@ -141,10 +172,14 @@
     }).join('') || '<p class="hint">None.</p>'
     const others = state.disks.filter((d) => !d.backup)
     $('otherDisks').innerHTML = others.map((d) => `<div class="disk">
-        <div class="title">${esc(d.model || d.name)} · ${esc(size(d.size))}</div>
-        ${d.usedBefore ? `<div class="meta">Used before as backup disk: ${esc(d.usedBefore.join(' / '))}. It may still hold an older copy.</div>` : ''}
+        <div class="title">${label(d, d.usedBefore ? d.usedBefore.join(' / ') : d.model || d.name)}</div>
+        ${d.usedBefore ? `<div class="meta">Used before as backup disk${d.lastCopy ? ', last copy ' + esc(when(d.lastCopy)) : ''}. It may still hold an older copy.</div>` : ''}
         <div class="meta">${esc(d.path)}${d.tran ? ' · ' + esc(d.tran.toUpperCase()) : ''}${d.mounted ? ' · mounted: unmount it before using it' : ''}</div>
         ${backups.length < 3 && d.id ? `<button data-prepare="${esc(d.id)}" ${d.mounted || state.setup !== 'ok' || (state.status || {}).state === 'running' ? 'disabled' : ''}>Use as backup disk</button>` : ''}
+      </div>`).join('') || '<p class="hint">None.</p>'
+    $('beforeDisks').innerHTML = (state.before || []).map((d) => `<div class="disk">
+        <div class="title">${label(d, d.usedBefore ? d.usedBefore.join(' / ') : d.model)}</div>
+        <div class="meta">Last connected ${esc(when(d.lastSeen))} (${esc(ago(d.lastSeen))})${d.usedBefore ? ' · last copy ' + (d.lastCopy ? esc(when(d.lastCopy)) : 'none') : ''}</div>
       </div>`).join('') || '<p class="hint">None.</p>'
     for (const b of document.querySelectorAll('[data-forget]')) b.onclick = () => forget(b.dataset.forget)
     for (const b of document.querySelectorAll('[data-rename]')) b.onclick = () => rename(b.dataset.rename)
@@ -173,11 +208,12 @@
 
   function renderHealth () {
     const smart = state.smart
-    const rows = [`<div class="health"><b>This computer's disk</b>: ${smartLine(smart && smart.system)}</div>`]
+    const sys = state.system
+    const rows = [`<div class="health">${sys ? label(sys, "This computer's disk") : "<b>This computer's disk</b>"}<br>${smartLine(smart && smart.system)}</div>`]
     for (const d of (state.config || { disks: [] }).disks) {
       const s = smart && smart.disks && smart.disks[d.id]
       const here = state.disks.some((x) => x.id === d.id)
-      rows.push(`<div class="health"><b>${esc(d.name)}</b>: ${s ? smartLine(s) : here ? 'not read yet' : 'not connected when last read'}</div>`)
+      rows.push(`<div class="health">${label(d)}<br>${s ? smartLine(s) : here ? 'not read yet' : 'not connected when last read'}</div>`)
     }
     const at = smart && smart.at ? `<p class="hint">Read ${esc(when(smart.at))}.</p>` : ''
     $('health').innerHTML = rows.join('') + (state.smartBusy ? '<p class="hint">Reading the disks…</p>' : at)
@@ -193,12 +229,27 @@
       $('tgNotifier').innerHTML = ac.notifiers.map((n) => `<option ${n === t.notifier ? 'selected' : ''}>${esc(n)}</option>`).join('')
       $('tgChat').value = t.chatId || ''
       $('tgToken').value = ''
-      $('tgToken').placeholder = t.tokenSet ? 'saved; leave empty to keep it' : 'from @BotFather'
+      $('tgToken').placeholder = t.tokenSet ? 'saved; paste a new one to change the bot' : '123456789:AAEhBOw…'
+      if (t.tokenSet && t.botName && !$('tgTokenStatus').textContent) {
+        $('tgTokenStatus').className = 'status ok'
+        $('tgTokenStatus').textContent = `✓ Bot @${t.botName}`
+      }
+      if (t.chatId && !$('tgChatStatus').textContent) {
+        $('tgChatStatus').className = 'status ok'
+        $('tgChatStatus').textContent = '✓ Chat connected'
+      }
       $('tgEachCopy').checked = t.eachCopy !== false
       $('tgMonthly').checked = t.monthly !== false
     }
     const source = (document.querySelector('input[name=tgSource]:checked') || {}).value || 'off'
     $('tgOwn').hidden = source !== 'own'
+    const bot = t && t.botName
+    $('tgOpenBot').hidden = !bot
+    if (bot) {
+      $('tgOpenBot').href = 'https://t.me/' + encodeURIComponent(bot)
+      $('tgOpenBot').textContent = 'Open @' + bot
+    }
+    $('tgDetect').hidden = !(t && t.tokenSet)
     $('tgNotifier').disabled = source !== 'alert-center'
     const notes = []
     if (ac.forwardsWarnings.length) {
@@ -261,7 +312,7 @@
   function renderHistory () {
     $('history').innerHTML = state.history.map((h) => `<tr>
       <td>${esc(when(h.startedAt))}${h.kind === 'prepare' ? '<br><span class="hint">preparing a new disk</span>' : ''}</td>
-      <td>${esc((h.disk && (h.disk.name || h.disk.model)) || '–')}</td>
+      <td>${h.disk ? label({ ...h.disk, ...(backupName(h.disk.id) || {}) }) : '–'}</td>
       <td>${esc(duration(h.startedAt, h.endedAt))}</td>
       <td><span class="result-${esc(h.result)}">${esc(h.result)}</span>${h.reason ? '<br><span class="hint">' + esc(h.reason) + '</span>' : ''}</td>
     </tr>`).join('') || '<tr><td colspan="4" class="hint">No clone yet.</td></tr>'
@@ -302,6 +353,21 @@
   function schedule () {
     clearTimeout(pending)
     pending = setTimeout(refresh, wasRunning ? 3000 : 20000)
+  }
+
+  // A call that asks for the PIN when needed and hands back the answer.
+  async function callWithPin (path, body) {
+    for (let tries = 0; ; tries++) {
+      try {
+        return await call(path, body)
+      } catch (e) {
+        if (!(e.pin && e.status === 403) || tries >= 2) throw e
+        sessionStorage.removeItem(PIN_KEY)
+        const pin = prompt(tries ? 'Wrong PIN. Try again:' : 'PIN for Disk Clone:')
+        if (!pin) throw e
+        sessionStorage.setItem(PIN_KEY, pin.trim())
+      }
+    }
   }
 
   async function act (path, body, confirmText) {
@@ -396,12 +462,42 @@
     const source = (document.querySelector('input[name=tgSource]:checked') || {}).value || 'off'
     const body = { source, eachCopy: $('tgEachCopy').checked, monthly: $('tgMonthly').checked }
     if (source === 'alert-center') body.notifier = $('tgNotifier').value
-    if (source === 'own') {
-      body.chatId = $('tgChat').value.trim()
-      if ($('tgToken').value.trim()) body.botToken = $('tgToken').value.trim()
-    }
+    if (source === 'own') body.chatId = $('tgChat').value.trim()
     if (await act('/telegram', body)) dirty.telegram = false
   }
+  function say (id, cls, text) {
+    $(id).className = 'status ' + cls
+    $(id).textContent = text
+  }
+  $('tgCheckToken').onclick = async () => {
+    const token = $('tgToken').value.trim()
+    if (!token) return say('tgTokenStatus', 'bad', 'Paste the token BotFather gave you.')
+    say('tgTokenStatus', '', 'Checking with Telegram…')
+    try {
+      const r = await callWithPin('/telegram-token', { token })
+      $('tgToken').value = ''
+      say('tgTokenStatus', 'ok', `✓ Bot @${r.username} saved. Now step 3.`)
+      say('tgChatStatus', '', '')
+      dirty.telegram = false
+      await refresh()
+    } catch (e) {
+      say('tgTokenStatus', 'bad', e.message)
+    }
+  }
+  async function detectChat () {
+    say('tgChatStatus', '', 'Waiting for you to press Start in your bot…')
+    try {
+      const r = await callWithPin('/telegram-detect', {})
+      say('tgChatStatus', 'ok', `✓ Connected${r.name ? ' with ' + r.name : ''}. A message is on its way.`)
+      dirty.telegram = false
+      await refresh()
+    } catch (e) {
+      say('tgChatStatus', 'bad', e.message)
+    }
+  }
+  $('tgOpenBot').addEventListener('click', () => setTimeout(detectChat, 300))
+  $('tgDetect').onclick = detectChat
+
   $('testTelegram').onclick = async () => {
     if (dirty.telegram) return alert('Save first, then send the test message.')
     if (await act('/telegram-test', {})) alert('Sent. Check Telegram.')
@@ -410,6 +506,54 @@
     $('readSmart').disabled = true
     $('health').insertAdjacentHTML('beforeend', '<p class="hint">Reading the disks, this can take a minute…</p>')
     await act('/smart', {})
+  }
+
+  // Choosing folders not to copy, biggest first.
+  let excludesBefore = ''
+  const chosen = () => $('excludes').value.split('\n').map((x) => x.trim()).filter(Boolean)
+  async function openFolder (folder) {
+    $('folderPath').innerHTML = folder.split('/').filter(Boolean).reduce((acc, part) => {
+      const at = (acc.at + '/' + part)
+      acc.html += ` / <a data-open="${esc(at)}">${esc(part)}</a>`
+      acc.at = at
+      return acc
+    }, { html: '<a data-open="/">This computer</a>', at: '' }).html
+    $('folderList').innerHTML = '<p class="hint" style="padding:8px">Measuring the folders… the first time can take a minute or two.</p>'
+    for (const a of document.querySelectorAll('#folderPath [data-open]')) a.onclick = () => openFolder(a.dataset.open)
+    try {
+      const r = await call('/sizes?path=' + encodeURIComponent(folder))
+      const out = new Set(chosen())
+      $('folderList').innerHTML = r.folders.map((f) => `<div class="folder${out.has(f.path) ? ' out' : ''}">
+          <span class="name">${esc(f.path.split('/').pop())}</span>
+          <span class="hint">${esc(size(f.size))}</span>
+          <button type="button" class="secondary" data-open="${esc(f.path)}">Open</button>
+          ${f.needed ? '<span class="hint">needed</span>' : `<button type="button" data-toggle="${esc(f.path)}">${out.has(f.path) ? 'Copy it' : "Don't copy"}</button>`}
+        </div>`).join('') || '<p class="hint" style="padding:8px">No folders inside.</p>'
+      for (const b of document.querySelectorAll('#folderList [data-open]')) b.onclick = () => openFolder(b.dataset.open)
+      for (const b of document.querySelectorAll('#folderList [data-toggle]')) {
+        b.onclick = () => {
+          const list = chosen()
+          const p = b.dataset.toggle
+          $('excludes').value = (list.includes(p) ? list.filter((x) => x !== p) : list.concat(p)).join('\n')
+          dirty.options = true
+          const row = b.closest('.folder')
+          row.classList.toggle('out')
+          b.textContent = row.classList.contains('out') ? 'Copy it' : "Don't copy"
+        }
+      }
+    } catch (e) {
+      $('folderList').innerHTML = `<p class="warning" style="padding:8px">${esc(e.login ? 'Log in to Signal K as an administrator first.' : e.message)}</p>`
+    }
+  }
+  $('chooseFolders').onclick = () => {
+    excludesBefore = $('excludes').value
+    $('foldersDialog').returnValue = ''
+    $('foldersDialog').showModal()
+    openFolder('/')
+  }
+  $('foldersDialog').onclose = () => {
+    if ($('foldersDialog').returnValue === 'save') $('saveOptions').click()
+    else $('excludes').value = excludesBefore
   }
 
   $('saveOptions').onclick = async () => {

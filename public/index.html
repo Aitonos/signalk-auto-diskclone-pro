@@ -29,6 +29,9 @@
 
     <section id="now" class="card">
       <h2>Now</h2>
+      <dl class="facts">
+        <dt>Runs from</dt><dd id="systemDisk">–</dd>
+      </dl>
       <div id="idle">
         <dl class="facts">
           <dt>Last clone</dt><dd id="lastClone">–</dd>
@@ -56,6 +59,8 @@
       <div id="backupDisks"></div>
       <h3>Other disks connected</h3>
       <div id="otherDisks"></div>
+      <h3>Other disks connected before</h3>
+      <div id="beforeDisks"></div>
     </section>
 
     <section class="card">
@@ -84,6 +89,7 @@
       <label class="row"><input type="checkbox" id="stopDocker"> Also stop Docker apps, such as Home Assistant, for those last minutes</label>
       <label for="excludes">Folders not to copy, one per line. Only for things that rebuild themselves, such as caches.</label>
       <textarea id="excludes" rows="4" spellcheck="false"></textarea>
+      <button id="chooseFolders" class="secondary">Choose folders…</button>
       <button id="saveOptions">Save options</button>
     </section>
 
@@ -94,10 +100,25 @@
       <label class="row" id="tgAlertCenterRow"><input type="radio" name="tgSource" value="alert-center"> Same Telegram bot as Alert Center <select id="tgNotifier"></select></label>
       <label class="row"><input type="radio" name="tgSource" value="own"> Its own Telegram bot</label>
       <div id="tgOwn" class="indent">
-        <label for="tgToken">Bot token</label>
-        <input id="tgToken" type="password" autocomplete="off" spellcheck="false">
-        <label for="tgChat">Chat id</label>
-        <input id="tgChat" autocomplete="off" spellcheck="false" placeholder="for example 123456789">
+        <ol class="guide">
+          <li><b>Create your bot.</b> In Telegram, send <code>/newbot</code> to @BotFather, choose a name and a username ending in <code>bot</code>. It answers with a token: copy it.
+            <a class="linkbutton" href="https://t.me/BotFather" target="_blank" rel="noopener">Open @BotFather</a></li>
+          <li><b>Paste the token.</b>
+            <input id="tgToken" type="password" autocomplete="off" spellcheck="false" placeholder="123456789:AAEhBOw…">
+            <button type="button" id="tgCheckToken">Check and save</button>
+            <div id="tgTokenStatus" class="status"></div></li>
+          <li><b>Connect your phone.</b> Open your bot and press <b>Start</b>. Disk Clone finds your chat and sends you a message.
+            <a id="tgOpenBot" class="linkbutton" target="_blank" rel="noopener" hidden></a>
+            <button type="button" id="tgDetect" class="secondary">Find my chat again</button>
+            <div id="tgChatStatus" class="status"></div></li>
+          <li><b>Test.</b> Press <b>Send a test message</b> below.</li>
+        </ol>
+        <details>
+          <summary class="hint">Advanced: a group, or a chat id typed by hand</summary>
+          <label for="tgChat">Chat id</label>
+          <input id="tgChat" autocomplete="off" spellcheck="false" placeholder="for example 123456789">
+          <p class="hint">Saved with the Save button below.</p>
+        </details>
       </div>
       <label class="row"><input type="checkbox" id="tgEachCopy"> After each backup</label>
       <label class="row"><input type="checkbox" id="tgMonthly"> Monthly report, on the 1st at 09:00</label>
@@ -140,6 +161,19 @@
       <div class="buttons">
         <button value="cancel" class="secondary">Cancel</button>
         <button id="prepareGo" value="ok" class="danger" disabled>Erase and prepare</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="foldersDialog">
+    <form method="dialog">
+      <h2>Folders not to copy</h2>
+      <p class="hint">Biggest first. Open a folder to look inside it. Leave out only what you can do without after a disk failure, such as caches, downloads or old recordings. Folders the copy needs to start cannot be chosen.</p>
+      <div id="folderPath" class="crumbs"></div>
+      <div id="folderList" class="folders"></div>
+      <div class="buttons">
+        <button value="cancel" class="secondary">Cancel</button>
+        <button value="save">Save</button>
       </div>
     </form>
   </dialog>

@@ -21,7 +21,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 # Raised whenever the plugin needs a newer helper; the page then asks to run install.sh again.
-HELPER_VERSION = 3
+HELPER_VERSION = 4
 
 CONFIG_DIR = '/etc/signalk-disk-clone'
 CONFIG_FILE = os.path.join(CONFIG_DIR, 'config.json')
@@ -34,6 +34,7 @@ REQUEST_FILE = os.path.join(STATE_DIR, 'request.json')
 LOCK_FILE = os.path.join(STATE_DIR, 'lock')
 LEDGER_FILE = os.path.join(STATE_DIR, 'ledger.jsonl')
 SMART_FILE = os.path.join(STATE_DIR, 'smart.json')
+ORIGIN_FILE = os.path.join(STATE_DIR, 'origin.json')   # only on a copy: where and when it was made
 TELEGRAM_FILE = os.path.join(CONFIG_DIR, 'telegram.json')      # root only: holds the bot token
 TELEGRAM_PUBLIC = os.path.join(STATE_DIR, 'telegram.json')     # the same, without the token
 MOUNT_POINT = '/mnt/signalk-disk-clone'
@@ -56,7 +57,7 @@ DEFAULT_CONFIG = {
     'signalkConfigDir': '',
 }
 
-DEFAULT_TELEGRAM = {'source': 'off', 'notifier': '', 'botToken': '', 'chatId': '',
+DEFAULT_TELEGRAM = {'source': 'off', 'notifier': '', 'botToken': '', 'botName': '', 'chatId': '',
                     'eachCopy': True, 'monthly': True}
 SEVERITIES = ['nominal', 'normal', 'alert', 'warn', 'alarm', 'emergency']
 
@@ -149,7 +150,36 @@ def next_name(disks):
     return f'Disk {n}'
 
 
-def check_settings(data):
+# Folders a copy cannot start or work without. SYSTEM folders are copied whole;
+# for KEEP folders only leaving out the folder itself (or one that holds it) is refused.
+SYSTEM = ['/bin', '/boot', '/etc', '/lib', '/lib64', '/sbin', '/usr']
+KEEP = ['/var/lib', '/root', '/home']
+
+
+def essentials(config):
+    keep = list(KEEP)
+    base = (config or {}).get('signalkConfigDir')
+    if base:
+        keep += [base, os.path.dirname(base)]
+    return {'system': SYSTEM, 'keep': keep}
+
+
+def exclude_problem(path, needed):
+    """Why a folder may not be left out of the copy, or None."""
+    path = path.rstrip('/') or '/'
+    needed = needed or {'system': [], 'keep': []}
+    if path == '/':
+        return 'the whole disk cannot be left out'
+    for n in needed['system']:
+        if path == n or n.startswith(path + '/') or path.startswith(n + '/'):
+            return f'{path} is part of the system; the copy could not start without it'
+    for n in needed['keep']:
+        if path == n or n.startswith(path + '/'):
+            return f'{path} holds what the copy needs to work'
+    return None
+
+
+def check_settings(data, needed=None):
     """Returns the settings in `data` that may be changed from Signal K, checked."""
     if not isinstance(data, dict):
         raise Refused('Settings must be an object')
@@ -162,6 +192,9 @@ def check_settings(data):
             if not isinstance(path, str) or not EXCLUDE_RE.match(path) or '/../' in path + '/' \
                     or path.rstrip('/') in ('', '/'):
                 raise Refused(f'Not an absolute path to leave out: {path!r}')
+            why = exclude_problem(path, needed)
+            if why:
+                raise Refused(why)
         out['excludes'] = [p.rstrip('/') for p in excludes]
     for key in ('stopDocker', 'checkAutopilot'):
         if key in data:
@@ -474,7 +507,8 @@ def alert_center_segment(name):
 
 def telegram_public(settings, ac):
     return {'source': settings['source'], 'notifier': settings['notifier'], 'chatId': settings['chatId'],
-            'tokenSet': bool(settings['botToken']), 'eachCopy': settings['eachCopy'],
+            'tokenSet': bool(settings['botToken']), 'botName': settings.get('botName') or '',
+            'eachCopy': settings['eachCopy'],
             'monthly': settings['monthly'],
             'alertCenter': {'notifiers': [n['name'] for n in alert_center_notifiers(ac)],
                             'forwardsWarnings': alert_center_forwards(ac)}}
@@ -726,7 +760,15 @@ def read_text(path):
         return ''
 
 
-def after_clone(job, device, layout):
+def origin_record(source, disk, at):
+    """What a copy keeps about itself, so the page can tell when the computer runs
+    from a backup copy: which disk it was copied from and when."""
+    def short(d):
+        return {k: d.get(k) for k in ('id', 'name', 'model', 'serial', 'size') if d.get(k)}
+    return {'copiedAt': at, 'from': short(source or {}), 'to': short(disk or {})}
+
+
+def after_clone(job, device, layout, disk=None, source=None):
     """Checks the copy: gives it its /boot/firmware mount point, measures it, checks that
     its boot files point at itself, and runs fsck on its partitions. Raises when the
     copy might not start."""
@@ -743,6 +785,14 @@ def after_clone(job, device, layout):
                 os.makedirs(os.path.join(MOUNT_POINT, 'boot/firmware'), exist_ok=True)
             st = os.statvfs(MOUNT_POINT)
             extra = {'cloneSize': st.f_blocks * st.f_frsize, 'cloneFree': st.f_bavail * st.f_frsize}
+            marker = os.path.join(MOUNT_POINT, ORIGIN_FILE.lstrip('/'))
+            try:
+                os.makedirs(os.path.dirname(marker), exist_ok=True)
+                with open(marker, 'w', encoding='utf-8') as f:
+                    json.dump(origin_record(source, {**(disk or {}), 'serial': device.get('serial')}, now_iso()), f)
+                os.chmod(marker, 0o644)
+            except OSError as e:
+                job.say(f'could not mark the copy: {e}')
             fstab = read_text(os.path.join(MOUNT_POINT, 'etc/fstab'))
         finally:
             run_cmd(['umount', MOUNT_POINT], check=False)
@@ -887,6 +937,36 @@ def telegram_credentials(settings, config):
         if chosen:
             return chosen.get('botToken'), chosen.get('chatId')
     return None, None
+
+
+def telegram_api(token, method, params=None, timeout=15):
+    """One call to the Telegram bot API. Returns (result, None) or (None, why)."""
+    body = json.dumps(params or {}).encode()
+    request = urllib.request.Request(f'https://api.telegram.org/bot{token}/{method}', data=body,
+                                     headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as r:
+            data = json.loads(r.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        try:
+            return None, json.loads(e.read().decode()).get('description') or f'HTTP {e.code}'
+        except ValueError:
+            return None, f'HTTP {e.code}'
+    except Exception as e:  # noqa: BLE001 - no network, DNS, timeout
+        return None, f'cannot reach Telegram: {e}'
+    if not data.get('ok'):
+        return None, data.get('description') or 'Telegram said no'
+    return data.get('result'), None
+
+
+def latest_chat(updates):
+    """The chat that last wrote to the bot (the Start button), from getUpdates."""
+    for u in reversed(updates or []):
+        chat = ((u.get('message') or u.get('edited_message') or {}).get('chat')) or {}
+        if chat.get('id') is not None:
+            return {'id': str(chat['id']),
+                    'name': str(chat.get('first_name') or chat.get('title') or chat.get('username') or '')}
+    return None
 
 
 def telegram_send(text, say=print, settings=None, config=None):
@@ -1052,7 +1132,12 @@ def run_job():
             job.phase('starting')
             job.start_services()
         job.phase('finishing')
-        extra = after_clone(job, next((d for d in lsblk() if d.get('path') == device['path']), device), layout)
+        everything = lsblk()
+        system = next((d for d in everything if d.get('name') == layout['disk']), {})
+        source = {'id': disk_id(system), 'model': (system.get('model') or '').strip(),
+                  'serial': (system.get('serial') or '').strip(), 'size': system.get('size')}
+        extra = after_clone(job, next((d for d in everything if d.get('path') == device['path']), device), layout,
+                            disk, source)
         try:
             collect_smart(config)
         except Exception as e:  # noqa: BLE001 - SMART is extra information
@@ -1155,8 +1240,8 @@ def cmd_set(args):
         data = json.loads(args[0])
     except ValueError:
         raise Refused('settings are not JSON') from None
-    changes = check_settings(data)
     config = load_config()
+    changes = check_settings(data, essentials(config))
     config.update(changes)
     write_json(CONFIG_FILE, config)
     if 'schedule' in changes:
@@ -1199,6 +1284,60 @@ def cmd_telegram_set(args):
     save_telegram(check_telegram(data, load_telegram()))
 
 
+def cmd_telegram_token(args):
+    """Step 2 of the guided setup: checks the token with Telegram and keeps it."""
+    if len(args) != 1 or not TOKEN_RE.match(args[0].strip()):
+        raise Refused("That doesn't look like a bot token. Copy the whole line BotFather gives you (numbers:letters).")
+    token = args[0].strip()
+    me, why = telegram_api(token, 'getMe')
+    if why:
+        raise Refused(f'Telegram does not accept this token: {why}')
+    settings = load_telegram()
+    if settings['botToken'] != token:
+        settings['chatId'] = ''
+    settings.update(source='own', botToken=token, botName=me.get('username') or '')
+    save_telegram(settings)
+    print(json.dumps({'username': me.get('username')}))
+
+
+def cmd_telegram_detect(_args):
+    """Step 3: waits up to 25 s for someone to press Start in the bot, keeps that chat
+    and says hello there."""
+    settings = load_telegram()
+    if not settings['botToken']:
+        raise Refused('Do step 2 first.')
+    updates, why = telegram_api(settings['botToken'], 'getUpdates', {'limit': 50, 'timeout': 25}, timeout=35)
+    if why:
+        raise Refused(why)
+    chat = latest_chat(updates)
+    if not chat:
+        raise Refused('No message yet. Open your bot, press Start, and try again.')
+    settings.update(source='own', chatId=chat['id'])
+    save_telegram(settings)
+    telegram_send(f'✅ Disk Clone on {socket.gethostname()} is connected. Backup messages will arrive here.',
+                  settings=settings)
+    print(json.dumps(chat))
+
+
+def cmd_sizes(args):
+    """Sizes of the folders inside one folder, on the system disk, for choosing what not to copy."""
+    if len(args) != 1:
+        raise Refused('usage: sizes <folder>')
+    folder = args[0].rstrip('/') or '/'
+    if not (folder == '/' or EXCLUDE_RE.match(folder)) or '/../' in folder + '/' or not os.path.isdir(folder) \
+            or os.path.realpath(folder) != folder:
+        raise Refused('Not a folder')
+    r = run_cmd(['du', '-x', '-B1', '--max-depth=1', folder], check=False, timeout=180)
+    needed = essentials(load_config())
+    rows = []
+    for line in r.stdout.splitlines():
+        size, _, path = line.partition('\t')
+        if path and path != folder and size.isdigit():
+            rows.append({'path': path, 'size': int(size), 'needed': bool(exclude_problem(path, needed))})
+    rows.sort(key=lambda x: -x['size'])
+    print(json.dumps({'folder': folder, 'folders': rows[:60]}))
+
+
 def cmd_telegram_test(_args):
     why = telegram_send(f'👋 Test message from Disk Clone on {socket.gethostname()}. '
                         'Backup reports will arrive here.')
@@ -1235,6 +1374,7 @@ COMMANDS = {
     'run': cmd_run, 'recover': cmd_recover, 'start': cmd_start, 'prepare': cmd_prepare,
     'forget': cmd_forget, 'rename': cmd_rename, 'set': cmd_set, 'cancel': cmd_cancel, 'version': cmd_version,
     'smart': cmd_smart, 'telegram-set': cmd_telegram_set, 'telegram-test': cmd_telegram_test, 'report': cmd_report,
+    'telegram-token': cmd_telegram_token, 'telegram-detect': cmd_telegram_detect, 'sizes': cmd_sizes,
 }
 
 

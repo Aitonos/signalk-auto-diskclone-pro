@@ -367,3 +367,44 @@ class Messages(unittest.TestCase):
         self.assertIn('• Disk 2 (disk, ?): newest good copy never ⚠️', text)
         self.assertIn('• Old disk (Kingston, serial K1): last copy 2026-03-01', text)
         self.assertIn("This computer's disk: healthy, 3% worn, 41 °C", text)
+
+
+class Folders(unittest.TestCase):
+    NEEDED = helper.essentials({'signalkConfigDir': '/home/pi/.signalk'})
+
+    def test_caches_and_downloads_may_be_left_out(self):
+        for ok in ('/home/pi/.cache', '/home/pi/.signalk/.cache/kopia', '/home/pi/Downloads', '/var/cache',
+                   '/var/lib/docker/volumes/old', '/opt/big'):
+            self.assertIsNone(helper.exclude_problem(ok, self.NEEDED), ok)
+
+    def test_what_the_copy_needs_is_refused(self):
+        for bad in ('/', '/usr', '/usr/share', '/boot/firmware', '/etc', '/var', '/var/lib', '/home', '/home/pi',
+                    '/home/pi/.signalk', '/root'):
+            self.assertIsNotNone(helper.exclude_problem(bad, self.NEEDED), bad)
+
+    def test_settings_refuse_it_too(self):
+        with self.assertRaises(helper.Refused):
+            helper.check_settings({'excludes': ['/home/pi']}, self.NEEDED)
+        self.assertEqual(helper.check_settings({'excludes': ['/home/pi/Downloads/']}, self.NEEDED),
+                         {'excludes': ['/home/pi/Downloads']})
+
+
+class Origin(unittest.TestCase):
+    def test_a_copy_knows_where_it_came_from(self):
+        rec = helper.origin_record({'id': 'serial:NVME', 'model': 'NX-256', 'serial': 'NVME', 'size': 256, 'x': 1},
+                                   {'id': 'serial:AAA', 'name': 'Clon OPV4', 'model': 'Tech', 'serial': 'AAA'},
+                                   '2026-12-20T04:40:00+00:00')
+        self.assertEqual(rec, {'copiedAt': '2026-12-20T04:40:00+00:00',
+                               'from': {'id': 'serial:NVME', 'model': 'NX-256', 'serial': 'NVME', 'size': 256},
+                               'to': {'id': 'serial:AAA', 'name': 'Clon OPV4', 'model': 'Tech', 'serial': 'AAA'}})
+
+
+class TelegramSetup(unittest.TestCase):
+    def test_the_last_chat_that_wrote(self):
+        updates = [{'message': {'chat': {'id': 1, 'first_name': 'Old'}}},
+                   {'my_chat_member': {}},
+                   {'message': {'chat': {'id': 42, 'first_name': 'Carlos'}}}]
+        self.assertEqual(helper.latest_chat(updates), {'id': '42', 'name': 'Carlos'})
+        self.assertIsNone(helper.latest_chat([]))
+        self.assertEqual(helper.latest_chat([{'message': {'chat': {'id': -100, 'title': 'Boat'}}}]),
+                         {'id': '-100', 'name': 'Boat'})

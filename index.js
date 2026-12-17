@@ -12,7 +12,7 @@ const { execFile } = require('child_process')
 
 const ID = 'signalk-disk-clone'
 const HELPER = '/usr/local/sbin/signalk-disk-clone-helper'
-const HELPER_VERSION = 3
+const HELPER_VERSION = 4
 const CONFIG_FILE = '/etc/signalk-disk-clone/config.json'
 const STATE_DIR = '/var/lib/signalk-disk-clone'
 const NOTIFICATION = 'notifications.diskClone'
@@ -22,6 +22,8 @@ const DAY_MS = 24 * 60 * 60 * 1000
 const SMART_RETRY_MS = 6 * 60 * 60 * 1000
 const PIN_TRIES = 5
 const PIN_LOCK_MS = 5 * 60 * 1000
+const SEEN_SAVE_MS = 10 * 60 * 1000
+const SEEN_KEEP = 20
 
 const runFile = (file, args, timeout = 30000) => new Promise((resolve) => {
   execFile(file, args, { timeout }, (error, stdout, stderr) => {
@@ -102,6 +104,8 @@ module.exports = (app, deps = {}) => {
   const configFile = deps.configFile || CONFIG_FILE
   const helper = deps.helper || HELPER
   const every = deps.every || setInterval
+  const dataDir = deps.dataDir || (app.getDataDirPath ? app.getDataDirPath() : null)
+  const seenFile = dataDir ? path.join(dataDir, 'seen.json') : null
   let timer = null
   const lastSent = {}
   let maxDays = 14
@@ -110,6 +114,9 @@ module.exports = (app, deps = {}) => {
   let pinLockedUntil = 0
   let smartBusy = false
   let smartTried = 0
+  let seen = null
+  let seenSavedAt = 0
+  let seenKeys = ''
 
   const readJson = (file, fallback) => {
     try {
@@ -150,27 +157,53 @@ module.exports = (app, deps = {}) => {
     return Number(r.stdout.trim()) >= HELPER_VERSION ? 'ok' : 'old'
   }
 
-  const listDisks = async (config) => {
-    const root = await run('findmnt', ['-n', '-o', 'SOURCE', '/'])
-    const bootDisk = (await run('lsblk', ['-n', '-o', 'PKNAME', root.stdout.trim()])).stdout.trim()
+  let bootDisk = null
+  // The disk this computer runs from, and the other disks connected now.
+  const scanDisks = async (config) => {
+    if (!bootDisk) {
+      const root = await run('findmnt', ['-n', '-o', 'SOURCE', '/'])
+      bootDisk = (await run('lsblk', ['-n', '-o', 'PKNAME', root.stdout.trim()])).stdout.trim() || null
+    }
     const out = await run('lsblk', ['-J', '-b', '-o', 'NAME,PATH,SIZE,MODEL,SERIAL,TRAN,TYPE,PTUUID,MOUNTPOINTS'])
     let devices = []
     try {
       devices = JSON.parse(out.stdout).blockdevices || []
     } catch (e) { /* no disks to show */ }
     const backups = new Set(((config && config.disks) || []).map((d) => d.id))
-    return devices
-      .filter((d) => d.type === 'disk' && d.name !== bootDisk && !/^(loop|ram|zram)/.test(d.name))
-      .map((d) => ({
-        id: diskId(d),
-        path: d.path,
-        name: d.name,
-        model: (d.model || '').trim(),
-        size: d.size,
-        tran: d.tran,
-        mounted: mounted(d),
-        backup: backups.has(diskId(d))
-      }))
+    const describe = (d) => ({
+      id: diskId(d),
+      path: d.path,
+      name: d.name,
+      model: (d.model || '').trim(),
+      serial: (d.serial || '').trim(),
+      size: d.size,
+      tran: d.tran,
+      mounted: mounted(d),
+      backup: backups.has(diskId(d))
+    })
+    const disks = devices.filter((d) => d.type === 'disk' && !/^(loop|ram|zram)/.test(d.name))
+    const system = disks.find((d) => d.name === bootDisk)
+    return { system: system ? describe(system) : null, others: disks.filter((d) => d !== system).map(describe) }
+  }
+
+  // When each disk was last seen connected, kept in the plugin's own folder.
+  const noteSeen = (others) => {
+    if (!seen) seen = readJson(seenFile, {}) || {}
+    const t = new Date(now()).toISOString()
+    for (const d of others) {
+      if (!d.id) continue
+      seen[d.id] = { id: d.id, model: d.model, serial: d.serial, size: d.size, lastSeen: t }
+    }
+    const keys = others.map((d) => d.id).filter(Boolean).sort().join(',')
+    if (!seenFile || (keys === seenKeys && now() - seenSavedAt < SEEN_SAVE_MS)) return
+    const kept = Object.values(seen).sort((a, b) => (b.lastSeen > a.lastSeen ? 1 : -1)).slice(0, SEEN_KEEP)
+    seen = Object.fromEntries(kept.map((d) => [d.id, d]))
+    try {
+      fs.mkdirSync(dataDir, { recursive: true })
+      fs.writeFileSync(seenFile, JSON.stringify(seen))
+      seenKeys = keys
+      seenSavedAt = now()
+    } catch (e) { /* only a convenience */ }
   }
 
   const bootUsage = () => {
@@ -209,6 +242,7 @@ module.exports = (app, deps = {}) => {
 
   const check = () => {
     const f = files()
+    scanDisks(f.config).then((d) => noteSeen(d.others)).catch(() => {})
     if (!f.config) return
     publish(assess({ config: f.config, history: f.history, diskState: f.diskState, now: now(), maxDays }))
     if (f.smart) publish(assessHealth({ smart: f.smart, config: f.config }), HEALTH_NOTIFICATION)
@@ -297,10 +331,23 @@ module.exports = (app, deps = {}) => {
       const f = files()
       const setup = await setupState()
       const ledger = ledgerDisks(readLedger())
-      const disks = (await listDisks(f.config)).map((d) => {
+      const scan = await scanDisks(f.config)
+      noteSeen(scan.others)
+      const usedBefore = (d) => {
         const known = ledger.find((l) => l.id === d.id)
-        return known ? { ...d, usedBefore: known.names } : d
-      })
+        return known ? { ...d, usedBefore: known.names, lastCopy: known.lastCopy } : d
+      }
+      const disks = scan.others.map(usedBefore)
+      const here = new Set(disks.map((d) => d.id))
+      const backupIds = new Set(((f.config && f.config.disks) || []).map((d) => d.id))
+      const systemId = scan.system && scan.system.id
+      const before = Object.values(seen || {})
+        .filter((d) => !here.has(d.id) && !backupIds.has(d.id) && d.id !== systemId)
+        .map(usedBefore)
+      // A copy carries a note of where it was made; if this computer runs from that
+      // very disk, it runs from a backup copy.
+      const originNote = readJson(path.join(stateDir, 'origin.json'), null)
+      const origin = originNote && originNote.to && systemId && originNote.to.id === systemId ? originNote : null
       res.json({
         setup,
         setupCommand,
@@ -309,6 +356,10 @@ module.exports = (app, deps = {}) => {
         history: f.history.slice(0, 20),
         diskState: f.diskState,
         disks,
+        before,
+        lastSeen: Object.fromEntries(Object.values(seen || {}).map((d) => [d.id, d.lastSeen])),
+        system: scan.system,
+        origin,
         boot: bootUsage(),
         nextRun: await nextRun(),
         alarm: f.config ? assess({ config: f.config, history: f.history, diskState: f.diskState, now: now(), maxDays }) : null,
@@ -363,6 +414,27 @@ module.exports = (app, deps = {}) => {
       helperCall(res, ['telegram-set', JSON.stringify(allowed)])
     })
     action('/telegram-test', (req, res) => helperCall(res, ['telegram-test']))
+    // The guided Telegram setup: these answer with what the helper printed.
+    const helperAnswer = async (res, args, timeout) => {
+      const r = await run('sudo', ['-n', helper, ...args], timeout)
+      if (r.code !== 0) return res.status(400).json({ error: (r.stderr || r.stdout).trim() || 'The helper refused' })
+      try {
+        res.json(JSON.parse(r.stdout))
+      } catch (e) {
+        res.json({ ok: true })
+      }
+    }
+    action('/telegram-token', (req, res) => {
+      const { token } = req.body || {}
+      if (typeof token !== 'string') return res.status(400).json({ error: 'token is needed' })
+      helperAnswer(res, ['telegram-token', token.trim()], 30000)
+    })
+    action('/telegram-detect', (req, res) => helperAnswer(res, ['telegram-detect'], 45000))
+    router.get('/sizes', (req, res) => {
+      const folder = String((req.query && req.query.path) || '/')
+      if (!/^\/[A-Za-z0-9_.\-/ ]{0,200}$/.test(folder)) return res.status(400).json({ error: 'Not a folder' })
+      helperAnswer(res, ['sizes', folder], 200000)
+    })
     action('/smart', async (req, res) => {
       if (smartBusy) return res.status(409).json({ error: 'The disks are being read already' })
       const r = await refreshSmart()

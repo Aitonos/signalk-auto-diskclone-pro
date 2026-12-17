@@ -8,12 +8,12 @@ Use one backup disk, or up to three that take turns: each copy goes to the conne
 
 ## What the page shows
 
-- **Now:** the last clone and the next one. While a clone runs, each step, how long it has taken and what it is copying.
-- **Backup disks:** each disk with its name, whether it is connected and its last good copy. Disks can be renamed, and other connected disks can be made backup disks from here.
+- **Now:** the disk this computer runs from, the last clone and the next one, with the disk each went or goes to. If the computer runs from a backup copy, for example after swapping in the backup disk when the system disk failed, it says so, with when and from which disk the copy was made. While a clone runs, each step, how long it has taken and what it is copying.
+- **Backup disks:** each disk with the name you give it, its model, serial number and size, whether it is connected (or when it was last connected) and its last good copy. Disks can be renamed, and other connected disks can be made backup disks from here. Disks connected before are listed too, with when they were last connected and, if they were backup disks, their last copy.
 - **Disk health:** the disks' own health readings (SMART), read once a day: whether a disk reports problems, and for NVMe disks how worn they are. Many USB enclosures don't pass these readings on; the page then says so.
 - **Space:** how much this computer uses, and the space used and free on each backup disk after its last clone.
 - **Schedule:** the days and the time, or off.
-- **Options:** folders not to copy (caches that rebuild themselves), whether to also stop Docker apps such as Home Assistant for the last minutes, and whether to wait while the autopilot is steering.
+- **Options:** folders not to copy, typed or chosen from a list of folders sorted by size (folders the copy needs to start cannot be left out), whether to also stop Docker apps such as Home Assistant for the last minutes, and whether to wait while the autopilot is steering.
 - **Telegram messages:** a message after each backup (how long it took, how big the copy is, the space left on the disk) and a report on the 1st of each month of every backup disk and how recent its copy is.
 - **Every disk this computer has copied to:** a permanent record. A disk stays on it after it is removed from the backup disks, so you can always tell which disk may still hold an older copy. It can't be edited from the page, and the file only takes new lines (`chattr +a`).
 - **History** of the last clones, and the **log** of the last one.
@@ -27,7 +27,7 @@ An optional PIN, in the plugin settings, is asked for before anything is started
 Choose one of these on the page:
 
 - **Same Telegram bot as Alert Center:** if you use the Alert Center plugin, Disk Clone sends its messages with the same bot and chat. Alert Center already passes Signal K warnings on, so a failed backup reaches you once, through Alert Center, not twice.
-- **Its own Telegram bot:** a bot token from @BotFather and your chat id.
+- **Its own Telegram bot:** the page walks you through it. Create the bot with @BotFather, paste its token (checked with Telegram), open your bot and press Start (your chat is found by itself and gets a message), and send a test message. A group or a chat id typed by hand is under Advanced.
 
 The messages are sent by the helper, not by Signal K. That way you still hear about it if Signal K does not start again after a backup.
 

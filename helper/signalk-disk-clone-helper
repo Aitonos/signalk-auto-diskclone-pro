@@ -833,6 +833,8 @@ def smartctl(path):
     summary = smart_summary(data)
     if not summary['available'] and path.startswith('/dev/sd'):
         summary = smart_summary(read(['-d', 'sat']))  # many USB bridges pass SAT commands
+        if not summary['available']:
+            summary['note'] = "its USB enclosure does not pass on the disk's health readings"
     return summary
 
 

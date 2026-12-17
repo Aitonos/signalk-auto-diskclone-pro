@@ -3,12 +3,12 @@
   const API = '/plugins/signalk-disk-clone'
   const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
   const STEPS = [
-    ['checking', 'Checks: the disk, and that no autopilot is engaged'],
-    ['pass1', 'First pass, with everything running'],
-    ['stopping', 'Stopping Signal K'],
-    ['pass2', 'Second pass, with Signal K stopped'],
+    ['checking', 'Checking the disk and the autopilot'],
+    ['pass1', 'Copying, with Signal K working'],
+    ['stopping', 'Stopping Signal K for a moment'],
+    ['pass2', 'Copying the last changes'],
     ['starting', 'Starting Signal K again'],
-    ['finishing', 'Checking the clone']
+    ['finishing', 'Checking the copy']
   ]
   const $ = (id) => document.getElementById(id)
   let state = null
@@ -196,7 +196,7 @@
       if (e.login) {
         banner('Log in to Signal K as an administrator to use this page. <a href="/admin/#/login">Log in</a>', true)
       } else if (wasRunning) {
-        banner('Signal K is stopped for the second pass of the clone. This page reconnects by itself when it is back.')
+        banner('Signal K is stopped while the last changes are copied. This page comes back by itself in a couple of minutes.')
       } else {
         banner('Cannot reach Signal K: ' + e.message)
       }
@@ -270,9 +270,9 @@
 
   $('showLog').onclick = showLog
   $('cloneNow').onclick = () => act('/clone', {},
-    'Start a clone now? Signal K stops for a few minutes during the second pass.')
+    'Copy this computer to the backup disk now? Signal K stops for a couple of minutes near the end and starts again by itself.')
   $('cancel').onclick = () => act('/cancel', {},
-    'Stop the clone? Signal K is started again if it was stopped. The disk keeps a partial copy until the next clone completes it.')
+    'Stop the copy? If Signal K was stopped, it starts again. The backup disk is left half updated until the next copy finishes the job.')
   $('copySetup').onclick = () => navigator.clipboard && navigator.clipboard.writeText(state.setupCommand)
 
   for (const id of ['schedEnabled', 'schedTime']) $(id).addEventListener('input', () => { dirty.schedule = true })

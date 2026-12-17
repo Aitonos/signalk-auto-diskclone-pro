@@ -34,7 +34,7 @@
           <dt>Next clone</dt><dd id="nextClone">–</dd>
         </dl>
         <button id="cloneNow">Clone now</button>
-        <p class="hint">A clone copies everything while Signal K runs, then stops Signal K (and Docker containers, if set) for a second, short pass, and starts them again.</p>
+        <p class="hint">Makes a full copy of this computer on the backup disk. Signal K keeps working while it copies, and stops for a couple of minutes at the end, so nothing changes while the last files are copied. Then it starts again by itself.</p>
       </div>
       <div id="running" hidden>
         <ol id="steps" class="steps"></ol>
@@ -43,7 +43,7 @@
           <dt>Running for</dt><dd id="runTime">–</dd>
           <dt>Doing</dt><dd id="runDetail">–</dd>
         </dl>
-        <button id="cancel" class="danger">Stop the clone</button>
+        <button id="cancel" class="danger">Stop the copy</button>
       </div>
     </section>
 
@@ -62,7 +62,7 @@
 
     <section class="card">
       <h2>Schedule</h2>
-      <label class="row"><input type="checkbox" id="schedEnabled"> Clone automatically</label>
+      <label class="row"><input type="checkbox" id="schedEnabled"> Copy automatically</label>
       <div id="schedDays" class="days"></div>
       <label class="row">At <input type="time" id="schedTime" value="04:30"></label>
       <button id="saveSchedule">Save schedule</button>
@@ -70,9 +70,9 @@
 
     <section class="card">
       <h2>Options</h2>
-      <label class="row"><input type="checkbox" id="checkAutopilot"> Skip the clone while an autopilot is engaged</label>
-      <label class="row"><input type="checkbox" id="stopDocker"> Stop running Docker containers during the second pass</label>
-      <label for="excludes">Leave out of the clone (one folder per line; caches that rebuild themselves)</label>
+      <label class="row"><input type="checkbox" id="checkAutopilot"> Don't copy while the autopilot is steering</label>
+      <label class="row"><input type="checkbox" id="stopDocker"> Also stop Docker apps, such as Home Assistant, for those last minutes</label>
+      <label for="excludes">Folders not to copy, one per line. Only for things that rebuild themselves, such as caches.</label>
       <textarea id="excludes" rows="4" spellcheck="false"></textarea>
       <button id="saveOptions">Save options</button>
     </section>

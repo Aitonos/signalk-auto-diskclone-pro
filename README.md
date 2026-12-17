@@ -10,17 +10,17 @@ Use one backup disk, or two that take turns: each clone goes to the disk with th
 - **Backup disks:** each disk, whether it is connected and its last good clone. Other connected disks can be made backup disks from here.
 - **Space:** how much this computer uses, and the space used and free on each backup disk after its last clone.
 - **Schedule:** the days and the time, or off.
-- **Options:** folders to leave out (caches that rebuild themselves), whether to stop Docker containers for the second pass, and whether to skip the clone while an autopilot is engaged.
+- **Options:** folders not to copy (caches that rebuild themselves), whether to also stop Docker apps such as Home Assistant for the last minutes, and whether to wait while the autopilot is steering.
 - **History** of the last clones, and the **log** of the last one.
 
 A Signal K warning (`notifications.diskClone`) goes out when a clone fails, or when the newest good clone is older than you set (14 days by default). It goes out once, not over and over. To get it on your phone, use a plugin that forwards notifications.
 
-## How a clone runs
+## How a copy works
 
-1. Checks that a backup disk is connected and not mounted, and that no autopilot is engaged.
-2. Copies everything while Signal K keeps running.
-3. Stops Signal K (and the running Docker containers, if set) and makes a second, short pass, so databases are copied at rest. This usually takes a few minutes.
-4. Starts everything again and checks the clone.
+1. It checks that a backup disk is connected and that the autopilot is not steering.
+2. It copies everything while Signal K keeps working.
+3. It stops Signal K for a couple of minutes, and your Docker apps if you chose so, and copies what changed in the meantime. That way nothing is copied halfway through being written.
+4. It starts everything again and checks the copy.
 
 The clone is made by [rpi-clone](https://github.com/geerlingguy/rpi-clone). It copies only what changed since the last clone, so after the first one a clone is quick. The copy runs as a systemd service, not inside Signal K, so it carries on while Signal K is stopped. Anything it stopped is started again at the end, if the clone is stopped, and at the next boot after a power cut.
 

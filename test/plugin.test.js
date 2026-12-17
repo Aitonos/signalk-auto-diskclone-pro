@@ -313,3 +313,13 @@ test('the master password goes to the helper on standard input, is not the PIN, 
   assert.strictEqual((await call(routes['POST /vault'], { do: 'check', password: 'right one here' }, pin)).code, 429)
   plugin.stop()
 })
+
+test('started from a locked copy, a warning says so on every screen', () => {
+  const { plugin, dir, messages } = setup()
+  fs.mkdirSync(path.join(dir, 'vault'))
+  fs.writeFileSync(path.join(dir, 'vault', 'sealed.json'), JSON.stringify({ sealedAt: '2026-12-18T00:46:00Z', files: ['a', 'b'] }))
+  plugin.start({})
+  const said = messages.map((m) => m.updates[0].values[0]).filter((v) => v.path === 'notifications.backupCopyLocked')
+  assert.strictEqual(said[said.length - 1].value.state, 'warn')
+  plugin.stop()
+})

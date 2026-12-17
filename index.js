@@ -18,6 +18,7 @@ const STATE_DIR = '/var/lib/auto-diskclone'
 const NOTIFICATION = 'notifications.diskClone'
 const HEALTH_NOTIFICATION = 'notifications.diskHealth'
 const UNPLUG_NOTIFICATION = 'notifications.backupDiskUnplugged'
+const LOCKED_NOTIFICATION = 'notifications.backupCopyLocked'
 const SPEED_RETEST_MS = 30 * 24 * 60 * 60 * 1000
 const CHECK_MS = 60 * 1000 // only reads a few small files
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -332,13 +333,21 @@ module.exports = (app, deps = {}) => {
     if (!f.config) return
     publish(assess({ config: f.config, history: f.history, diskState: f.diskState, now: now(), maxDays }))
     if (f.smart) publish(assessHealth({ smart: f.smart, config: f.config }), HEALTH_NOTIFICATION)
+    // Started from a copy whose passwords are still in its vault: said on every screen.
+    const locked = lockedCopy()
+    if (locked && !locked.restoringAt) {
+      publish({ state: 'warn', message: 'This computer runs from a backup copy and its passwords are locked. Open Auto Diskclone Pro to unlock them.' }, LOCKED_NOTIFICATION)
+    } else if (lastSent[LOCKED_NOTIFICATION]) {
+      publish({ state: 'normal', message: 'The passwords are back' }, LOCKED_NOTIFICATION)
+    }
     const smartAge = f.smart && f.smart.at ? now() - Date.parse(f.smart.at) : Infinity
     if (!(smartAge < DAY_MS) && !smartBusy && f.status.state !== 'running' && now() - smartTried > SMART_RETRY_MS) {
       refreshSmart()
     }
     const last = f.history[0]
     if (app.setPluginStatus) {
-      if (f.status.state === 'running') app.setPluginStatus(`Cloning: ${f.status.phase}`)
+      if (locked && !locked.restoringAt) app.setPluginStatus('Running from a backup copy with its passwords locked: open Auto Diskclone Pro to unlock them')
+      else if (f.status.state === 'running') app.setPluginStatus(`Cloning: ${f.status.phase}`)
       else if (last) app.setPluginStatus(`Last clone ${last.endedAt}: ${last.result}${last.reason ? ' (' + last.reason + ')' : ''}`)
       else app.setPluginStatus('No clone yet')
     }

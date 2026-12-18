@@ -600,3 +600,15 @@ class Vault(unittest.TestCase):
             self.assertEqual(helper.open_private('a brand new password', keys)[1], 'password')
             self.assertEqual(helper.open_private('a long master password', keys), (None, None))
             self.assertEqual(helper.open_private(recovery, keys)[1], 'recovery')
+
+
+class Trim(unittest.TestCase):
+    def test_only_when_the_disk_says_it_can(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, value in (('sda', '0'), ('sdb', '2147450880')):
+                os.makedirs(os.path.join(tmp, name, 'queue'))
+                helper.write_bytes(os.path.join(tmp, name, 'queue', 'discard_max_bytes'), value.encode())
+            self.assertFalse(helper.trim_supported('sda', tmp))
+            self.assertTrue(helper.trim_supported('sdb', tmp))
+            self.assertFalse(helper.trim_supported('sdc', tmp))

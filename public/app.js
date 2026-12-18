@@ -175,7 +175,9 @@
     const boot = st.bootOk === true ? 'starts on its own' : st.bootOk === false ? '<span class="warning">might not start: its start-up files point at another disk</span>' : ''
     const vault = st.vault === 'locked' ? `passwords locked in its vault (${esc(st.vaultFiles)} ${st.vaultFiles === 1 ? 'file' : 'files'})`
       : st.vault === 'failed' ? '<span class="warning">its passwords could not be locked, so they were left out of it</span>' : ''
-    return `<p>Check of the last copy: ${[fsck, boot, vault].filter(Boolean).join(' · ')}</p>`
+    const trim = st.trim === 'done' ? 'free space wiped' : st.trim === 'failed' ? '<span class="warning">free space could not be wiped</span>' : ''
+    return `<p>Check of the last copy: ${[fsck, boot, vault, trim].filter(Boolean).join(' · ')}</p>` +
+      (st.vault === 'locked' && st.trim === 'not supported' ? '<p class="hint">This disk cannot wipe its free space (no TRIM through its USB case), so files deleted from it, passwords from before the master password included, may still be found there with recovery tools.</p>' : '')
   }
 
   function speedLine (id) {

@@ -823,6 +823,15 @@ def after_clone(job, device, layout, disk=None, source=None):
                 except Exception as e:  # noqa: BLE001 - reported, the copy itself is fine
                     job.say(f'vault: {e}')
                     extra.update(vault='failed', vaultProblem=str(e))
+            # Deleted files, such as passwords now in the vault, can linger in an SSD's free
+            # blocks; TRIM wipes them, where the disk allows it.
+            extra['trim'] = 'not supported'
+            if trim_supported(device.get('name') or '') and shutil.which('fstrim'):
+                job.status['detail'] = "wiping the copy's free space"
+                job.save()
+                t = run_cmd(['fstrim', '-v', MOUNT_POINT], check=False, timeout=1800)
+                job.say(f'fstrim: exit {t.returncode} {(t.stdout + t.stderr).strip()[-200:]}')
+                extra['trim'] = 'done' if t.returncode == 0 else 'failed'
         finally:
             run_cmd(['umount', MOUNT_POINT], check=False)
     else:
@@ -900,6 +909,16 @@ def write_bytes(path, data, mode=0o600):
         f.write(data)
     os.chmod(tmp, mode)
     os.replace(tmp, path)
+
+
+def trim_supported(device_name, sys_block='/sys/block'):
+    """Whether the disk says it can wipe freed blocks (TRIM). Never forced: a USB bridge
+    that says no may fail or drop off when made to."""
+    try:
+        with open(os.path.join(sys_block, device_name, 'queue', 'discard_max_bytes')) as f:
+            return int(f.read().strip() or 0) > 0
+    except (OSError, ValueError):
+        return False
 
 
 def read_bytes(path):

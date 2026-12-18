@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.0 — 2026-12-18 — A master password for the copies' passwords
+
+- A master password. Each copy locks its passwords and keys in a vault on the backup disk: the Tailscale identity, SSH keys, Home Assistant's logins and integrations, token and password files in the Signal K folder, GitHub, npm and Claude tokens, and the plugin's own Telegram bot. Plugin settings keep their place with the secrets emptied, and the plugins stay on. The copy gets new SSH host keys and a new key for Signal K's logins. The Wi-Fi stays, so the copy's page can be reached.
+- Locking needs only a public key, so copies still run at night with nobody there. Opening needs the master password or the code on a printable recovery sheet, which keeps working after the password changes.
+- A computer started from a locked copy raises a Signal K warning, `notifications.backupCopyLocked`, and its page asks for the master password; everything comes back in a minute or two.
+- After each copy, its free space is wiped with TRIM where the disk allows it; the page says when a disk can't.
+- Copies made before the record of disks started now count in it.
+- When the computer runs from one of its backup disks, that disk says so, instead of "not connected".
+- In the folder chooser, a folder opens by clicking it, and what the copy needs is marked "always copied".
+- A tip on labelling backup disks.
+
 ## 0.2.0
 
 - After each copy, its file system is checked with fsck and its start-up files must point at the backup disk itself; a copy that fails is reported as failed.

@@ -217,7 +217,10 @@
       const st = state.diskState[d.id] || {}
       const seenAt = (state.lastSeen || {})[d.id]
       const sm = (smart.disks || {})[d.id]
-      const where = !connected.has(d.id)
+      // After a swap, the computer runs from one of its own backup disks.
+      const isSystem = Boolean(sys && sys.id === d.id)
+      const where = isSystem ? '<b>this computer runs from it now</b>'
+        : !connected.has(d.id)
         ? 'not connected' + (seenAt ? ', last connected ' + esc(when(seenAt)) + ' (' + esc(ago(seenAt)) + ')' : '')
         : busy === d.id ? '<span class="warning">copying now: don\'t unplug it</span>' : 'connected · safe to unplug'
       const tooSmall = boot && d.size && boot.used > d.size * 0.95
@@ -226,7 +229,7 @@
         <span class="hint">${where}</span><br>
         Last good clone: ${st.lastOk ? esc(when(st.lastOk)) + ' (' + esc(ago(st.lastOk)) + ')' : 'none yet'}${st.lastResult && st.lastResult !== 'ok' ? ' · last try: <span class="result-' + esc(st.lastResult) + '">' + esc(st.lastResult) + '</span>' : ''}
         ${tooSmall ? `<br><span class="warning">${esc(d.name)} is too small for what this computer uses.</span>` : ''}
-        ${!connected.has(d.id) ? '<br>' + labelReminder(d) : ''}
+        ${!connected.has(d.id) && !isSystem ? '<br>' + labelReminder(d) : ''}
         ${info('disk:' + d.id, 'Health, space and checks',
           smartDetails(sm) +
           (st.cloneSize ? `<p>After its last clone: ${esc(size(st.cloneSize - st.cloneFree))} used, ${esc(size(st.cloneFree))} free</p>${bar(st.cloneSize - st.cloneFree, st.cloneSize)}` : '<p>Space is measured after its first clone.</p>') +

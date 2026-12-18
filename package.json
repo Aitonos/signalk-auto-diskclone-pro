@@ -1,6 +1,6 @@
 {
   "name": "signalk-auto-diskclone-pro",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Your boat computer, cloned and ready to swap in. Automatic bootable backups to USB disks that take turns, checked after every copy, with disk health, Telegram reports and an alarm if a backup disk goes missing.",
   "main": "index.js",
   "keywords": [
@@ -10,7 +10,10 @@
     "signalk-category-hardware",
     "raspberry-pi",
     "backup",
-    "rpi-clone"
+    "rpi-clone",
+    "clone",
+    "bootable",
+    "disk-health"
   ],
   "author": {
     "name": "Aitonos",
@@ -20,16 +23,26 @@
   "signalk-plugin-enabled-by-default": true,
   "signalk": {
     "displayName": "Auto Diskclone Pro",
-    "appIcon": "./icon.png"
+    "appIcon": "./icon.png",
+    "screenshots": [
+      "./docs/screenshots/1_now.jpg",
+      "./docs/screenshots/5_locked_copy.jpg",
+      "./docs/screenshots/4_master_password.jpg",
+      "./docs/screenshots/2_choose_a_disk.jpg",
+      "./docs/screenshots/3_folders.jpg",
+      "./docs/screenshots/6_history.jpg"
+    ]
   },
   "files": [
     "index.js",
     "helper",
     "public",
     "README.md",
+    "docs/screenshots/",
     "CHANGELOG.md",
     "LICENSE",
-    "NOTICE"
+    "NOTICE",
+    "!**/__pycache__"
   ],
   "engines": {
     "node": ">=18.15"

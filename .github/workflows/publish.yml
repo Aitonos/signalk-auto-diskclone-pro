@@ -1,0 +1,138 @@
+# NPM publish via GitHub Actions using Trusted Publishing (OIDC).
+# Configured in npmjs.com -> package settings -> Trusted Publisher with
+# Organization=Aitonos, Repository=signalk-auto-diskclone-pro,
+# Workflow=publish.yml. No NPM_TOKEN secret needed: GitHub signs an OIDC
+# token that npm verifies against the trusted publisher config, and npm
+# adds a "verified provenance" badge on the package page.
+#
+# Trigger: any tag matching v* (typical semver: v2.0.1, v2.1.0, v3.0.0).
+# Also supports manual trigger from the Actions tab for reruns.
+
+name: publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Reason for manual run (for the audit trail)"
+        required: false
+        default: "manual rerun"
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      # id-token: write is REQUIRED for OIDC / Trusted Publishing.
+      # contents: read lets the checkout step read the repo.
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      # setup-node@v4 with Node 22 still ships npm 10.x, which pre-dates
+      # full support for Trusted Publishing (OIDC) as a publish credential
+      # (the provenance signing works but the final PUT fails with 404).
+      # Force the latest npm so `npm publish` and Trusted Publisher agree
+      # on the OIDC handshake. Reference:
+      # https://docs.npmjs.com/trusted-publishers
+      - name: Upgrade npm to latest (Trusted Publishing needs >= 11.5.1)
+        run: |
+          npm install -g npm@latest
+          echo "npm version: $(npm --version)"
+
+      - name: Sanity check - package.json version matches tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="${GITHUB_REF#refs/tags/v}"
+          PKG=$(node -p "require('./package.json').version")
+          echo "Tag version:     $TAG"
+          echo "package.json:    $PKG"
+          if [ "$TAG" != "$PKG" ]; then
+            echo "::error::Tag v$TAG does not match package.json version $PKG"
+            exit 1
+          fi
+
+      - name: Sanity check - LICENSE and NOTICE files present
+        run: |
+          for f in LICENSE NOTICE; do
+            if [ ! -s "$f" ]; then
+              echo "::error::$f is missing or empty. AGPL-3.0 requires the LICENSE text to ship with the package."
+              exit 1
+            fi
+          done
+          # Quick content sanity: LICENSE should mention AGPL when the
+          # package.json declares AGPL. Catches an accidental swap.
+          PKG_LIC=$(node -p "require('./package.json').license")
+          if [[ "$PKG_LIC" == AGPL* ]] && ! grep -q "GNU AFFERO GENERAL PUBLIC LICENSE" LICENSE; then
+            echo "::error::package.json declares $PKG_LIC but LICENSE does not carry the AGPL text."
+            exit 1
+          fi
+          echo "License files present and consistent with package.json license=$PKG_LIC"
+
+      # No dependencies and nothing to build: plain JavaScript and a Python helper.
+      - name: Tests (plugin and helper)
+        run: npm test
+
+      - name: Determine npm dist-tag
+        id: disttag
+        run: |
+          PKG=$(node -p "require('./package.json').version")
+          if [[ "$PKG" == *"-experimental"* ]]; then
+            echo "tag=experimental" >> $GITHUB_OUTPUT
+          elif [[ "$PKG" == *"-beta"* ]]; then
+            echo "tag=beta" >> $GITHUB_OUTPUT
+          elif [[ "$PKG" == *"-"* ]]; then
+            echo "tag=next" >> $GITHUB_OUTPUT
+          else
+            echo "tag=latest" >> $GITHUB_OUTPUT
+          fi
+          echo "Publishing under dist-tag: $(cat $GITHUB_OUTPUT | grep tag=)"
+
+      - name: Publish to npm (Trusted Publisher + provenance)
+        run: npm publish --access public --provenance --tag "${{ steps.disttag.outputs.tag }}"
+
+  # The Signal K App Store builds its Changelog tab from the GitHub
+  # releases feed. A bare tag shows up there as its truncated commit
+  # subject, so every published tag also gets a Release whose notes are
+  # that version's section of CHANGELOG.md.
+  release:
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Create GitHub Release from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER="${GITHUB_REF#refs/tags/v}"
+          node -e '
+            const fs = require("fs");
+            const ver = process.argv[1];
+            const parts = fs.readFileSync("CHANGELOG.md", "utf8").split(/^## /m);
+            const sec = parts.find((p) => p.startsWith(ver + " "));
+            if (!sec) { console.error("no CHANGELOG section for " + ver); process.exit(1); }
+            const nl = sec.indexOf("\n");
+            const bits = sec.slice(0, nl).split("—").map((s) => s.trim());
+            fs.writeFileSync("title.txt", "v" + ver + (bits[2] ? " — " + bits[2] : ""));
+            fs.writeFileSync("notes.md", sec.slice(nl + 1).trim() + "\n");
+          ' "$VER"
+          if gh release view "v$VER" >/dev/null 2>&1; then
+            gh release edit "v$VER" --title "$(cat title.txt)" --notes-file notes.md
+          else
+            gh release create "v$VER" --verify-tag --title "$(cat title.txt)" --notes-file notes.md
+          fi

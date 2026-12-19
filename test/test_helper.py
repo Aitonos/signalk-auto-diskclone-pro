@@ -399,6 +399,62 @@ class Origin(unittest.TestCase):
                                'to': {'id': 'serial:AAA', 'name': 'Clon OPV4', 'model': 'Tech', 'serial': 'AAA'}})
 
 
+class OwnSnapshot(unittest.TestCase):
+    ORIGIN = {'copiedAt': '2026-12-17T23:46:53+00:00'}
+
+    def test_the_clone_that_made_this_copy_is_not_interrupted(self):
+        status = {'state': 'running', 'kind': 'clone', 'startedAt': '2026-12-17T23:42:17+00:00'}
+        self.assertTrue(helper.is_own_snapshot(status, self.ORIGIN))
+
+    def test_a_later_clone_from_the_copy_was_interrupted(self):
+        status = {'state': 'running', 'kind': 'clone', 'startedAt': '2026-12-19T04:30:00+00:00'}
+        self.assertFalse(helper.is_own_snapshot(status, self.ORIGIN))
+
+    def test_not_a_copy_or_not_running(self):
+        running = {'state': 'running', 'kind': 'clone', 'startedAt': '2026-12-17T23:42:17+00:00'}
+        self.assertFalse(helper.is_own_snapshot(running, None))
+        self.assertFalse(helper.is_own_snapshot({**running, 'state': 'idle'}, self.ORIGIN))
+        self.assertFalse(helper.is_own_snapshot({**running, 'kind': 'prepare'}, self.ORIGIN))
+
+
+class DesktopMount(unittest.TestCase):
+    def disk(self, *points):
+        return {'path': '/dev/sda', 'mountpoints': [None],
+                'children': [{'path': f'/dev/sda{i + 1}', 'mountpoints': [p]} for i, p in enumerate(points)]}
+
+    def test_mounted_by_the_desktop_on_plugging_in(self):
+        self.assertTrue(helper.desktop_mounted_only(self.disk('/media/pi/bootfs', '/media/pi/rootfs')))
+        self.assertTrue(helper.desktop_mounted_only(self.disk('/run/media/pi/rootfs', None)))
+
+    def test_mounted_on_purpose_is_left_alone(self):
+        self.assertFalse(helper.desktop_mounted_only(self.disk('/media/pi/bootfs', '/mnt/clone')))
+        self.assertFalse(helper.desktop_mounted_only(self.disk('/srv/data')))
+
+    def test_not_mounted(self):
+        self.assertFalse(helper.desktop_mounted_only(self.disk(None, None)))
+        self.assertEqual(helper.release_desktop_mount(self.disk(None), print)['path'], '/dev/sda')
+
+    def test_mounted_on_purpose_refuses(self):
+        with self.assertRaises(helper.Refused):
+            helper.release_desktop_mount(self.disk('/mnt/clone'), print)
+
+
+class BrowserPasswords(unittest.TestCase):
+    def test_firefox_saved_passwords_go_to_the_vault(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            prof = os.path.join(root, 'home', 'pi', '.mozilla', 'firefox', 'abc.default-release')
+            os.makedirs(prof)
+            for name in ('logins.json', 'key4.db', 'places.sqlite'):
+                with open(os.path.join(prof, name), 'w') as f:
+                    f.write('x')
+            found = dict(helper.vault_targets(root, {}))
+            base = 'home/pi/.mozilla/firefox/abc.default-release/'
+            self.assertEqual(found.get(base + 'logins.json'), 'remove')
+            self.assertEqual(found.get(base + 'key4.db'), 'remove')
+            self.assertNotIn(base + 'places.sqlite', found)
+
+
 class TelegramSetup(unittest.TestCase):
     def test_the_last_chat_that_wrote(self):
         updates = [{'message': {'chat': {'id': 1, 'first_name': 'Old'}}},

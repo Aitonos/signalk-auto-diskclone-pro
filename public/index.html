@@ -35,6 +35,7 @@
         <p id="lockedWhy"></p>
         <div class="row wrap" id="lockedForm">
           <input id="unlockPw" type="password" autocomplete="current-password" placeholder="master password or recovery code">
+          <button type="button" class="secondary" data-show="unlockPw">Show</button>
           <button id="unlock">Unlock</button>
         </div>
       </div>
@@ -236,6 +237,16 @@
       <div class="buttons">
         <button type="button" id="printRecovery" class="secondary">Print the sheet</button>
         <button value="ok">I have kept it</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="noticeDialog">
+    <form method="dialog">
+      <h2 id="noticeTitle"></h2>
+      <div id="noticeBody"></div>
+      <div class="buttons">
+        <button value="ok">OK</button>
       </div>
     </form>
   </dialog>

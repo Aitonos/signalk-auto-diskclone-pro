@@ -12,7 +12,7 @@ const { execFile } = require('child_process')
 
 const ID = 'signalk-auto-diskclone-pro'
 const HELPER = '/usr/local/sbin/auto-diskclone-helper'
-const HELPER_VERSION = 7
+const HELPER_VERSION = 8
 const CONFIG_FILE = '/etc/auto-diskclone/config.json'
 const STATE_DIR = '/var/lib/auto-diskclone'
 const NOTIFICATION = 'notifications.diskClone'
@@ -46,6 +46,13 @@ const diskId = (d) => {
   if (serial) return 'serial:' + serial
   const ptuuid = (d.ptuuid || '').trim()
   return ptuuid ? 'ptuuid:' + ptuuid : null
+}
+
+// The backup disk this computer runs from, if any: after a swap it runs from one of them.
+const systemBackupOf = (config, system) => {
+  if (!system) return null
+  return ((config && config.disks) || []).find((d) => d.id === system.id ||
+    (d.ptuuid && system.ptuuid && d.ptuuid === system.ptuuid)) || null
 }
 
 const mounted = (d) => (d.mountpoints || []).some(Boolean) || (d.children || []).some(mounted)
@@ -218,6 +225,7 @@ module.exports = (app, deps = {}) => {
       name: d.name,
       model: (d.model || '').trim(),
       serial: (d.serial || '').trim(),
+      ptuuid: (d.ptuuid || '').trim(),
       size: d.size,
       tran: d.tran,
       mounted: mounted(d),
@@ -459,8 +467,14 @@ module.exports = (app, deps = {}) => {
         .map(usedBefore)
       // A copy carries a note of where it was made; if this computer runs from that
       // very disk, it runs from a backup copy.
+      // A backup disk keeps its partition table id when it leaves its USB case for the
+      // computer's own slot, where the case's serial number no longer shows.
+      const systemBackup = systemBackupOf(f.config, scan.system)
       const originNote = readJson(path.join(stateDir, 'origin.json'), null)
-      const origin = originNote && originNote.to && systemId && originNote.to.id === systemId ? originNote : null
+      const origin = originNote && originNote.to && systemId &&
+        (originNote.to.id === systemId || (systemBackup && originNote.to.id === systemBackup.id) ||
+          (originNote.to.ptuuid && originNote.to.ptuuid === scan.system.ptuuid))
+        ? originNote : null
       res.json({
         setup,
         setupCommand,
@@ -472,6 +486,7 @@ module.exports = (app, deps = {}) => {
         before,
         lastSeen: Object.fromEntries(Object.values(seen || {}).map((d) => [d.id, d.lastSeen])),
         system: scan.system,
+        systemBackupId: systemBackup ? systemBackup.id : null,
         origin,
         boot: bootUsage(),
         nextRun: await nextRun(),
@@ -650,6 +665,7 @@ module.exports.assess = assess
 module.exports.assessHealth = assessHealth
 module.exports.ledgerDisks = ledgerDisks
 module.exports.diskId = diskId
+module.exports.systemBackupOf = systemBackupOf
 module.exports.describeExclude = describeExclude
 module.exports.hashPin = hashPin
 module.exports.pinMatches = pinMatches

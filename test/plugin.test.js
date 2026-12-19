@@ -45,6 +45,17 @@ test('disk ids match the helper', () => {
   assert.strictEqual(makePlugin.diskId({}), null)
 })
 
+test('a backup disk moved from its USB case into the computer is still known', () => {
+  const config = { disks: [{ id: 'serial:DD56', ptuuid: '67fcd33b', name: 'Clon OPV4' }] }
+  // In its case: the case's serial number.
+  assert.strictEqual(makePlugin.systemBackupOf(config, { id: 'serial:DD56', ptuuid: '67fcd33b' }).name, 'Clon OPV4')
+  // In the computer's own slot: the disk's own serial, the same partition table id.
+  assert.strictEqual(makePlugin.systemBackupOf(config, { id: 'serial:Z0TP', ptuuid: '67fcd33b' }).name, 'Clon OPV4')
+  // The original disk.
+  assert.strictEqual(makePlugin.systemBackupOf(config, { id: 'serial:0038', ptuuid: '2962ddf9' }), null)
+  assert.strictEqual(makePlugin.systemBackupOf(config, null), null)
+})
+
 // A router that records the handlers, and a response that records the answer.
 const routerFor = (plugin) => {
   const routes = {}
@@ -92,7 +103,7 @@ const setup = (options) => {
       return { code: 0, stdout: JSON.stringify(shown), stderr: '' }
     }
     if (file === 'systemctl') return { code: 0, stdout: 'Sun 2026-12-27 04:30:00 CET\n', stderr: '' }
-    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '7\n', stderr: '' }
+    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '8\n', stderr: '' }
     if (file === 'sudo' && args[2] === 'set' && args[3].includes('"time":"4:30"')) return { code: 3, stdout: '', stderr: 'schedule.time must be HH:MM' }
     return { code: 0, stdout: '', stderr: '' }
   }

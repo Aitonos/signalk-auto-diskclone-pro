@@ -26,7 +26,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 # Raised whenever the plugin needs a newer helper; the page then asks to run install.sh again.
-HELPER_VERSION = 7
+HELPER_VERSION = 8
 
 CONFIG_DIR = '/etc/auto-diskclone'
 CONFIG_FILE = os.path.join(CONFIG_DIR, 'config.json')
@@ -626,6 +626,40 @@ def is_mounted(device):
     return any(is_mounted(c) for c in device.get('children') or [])
 
 
+# Where the desktop mounts a disk by itself when it is plugged in.
+AUTOMOUNT_ROOTS = ('/media/', '/run/media/')
+
+
+def mount_points(device):
+    points = [m for m in device.get('mountpoints') or [] if m]
+    for c in device.get('children') or []:
+        points += mount_points(c)
+    return points
+
+
+def desktop_mounted_only(device):
+    """True when every mount of the disk is one the desktop made by itself on plugging
+    it in, which is safe to undo before a copy. Anything else was mounted on purpose."""
+    points = mount_points(device)
+    return bool(points) and all(p.startswith(AUTOMOUNT_ROOTS) for p in points)
+
+
+def release_desktop_mount(device, say):
+    """Unmounts a backup disk the desktop mounted by itself, so the copy can go on.
+    Raises Refused when it is mounted some other way or stays mounted."""
+    if not is_mounted(device):
+        return device
+    if not desktop_mounted_only(device):
+        raise Refused(f"{device['path']} is mounted")
+    for point in sorted(mount_points(device), key=len, reverse=True):
+        say(f'unmounting {point} (the desktop mounted it when the disk was plugged in)')
+        run_cmd(['umount', point], check=False)
+    fresh = next((d for d in lsblk() if d.get('path') == device.get('path')), device)
+    if is_mounted(fresh):
+        raise Refused(f"{device['path']} is mounted and could not be unmounted")
+    return fresh
+
+
 class Job:
     """One clone or preparation, with the services it stopped, so they are always
     started again: at the end, on SIGTERM, and at the next boot after a power cut."""
@@ -784,8 +818,17 @@ def origin_record(source, disk, at):
     """What a copy keeps about itself, so the page can tell when the computer runs
     from a backup copy: which disk it was copied from and when."""
     def short(d):
-        return {k: d.get(k) for k in ('id', 'name', 'model', 'serial', 'size') if d.get(k)}
+        return {k: d.get(k) for k in ('id', 'name', 'model', 'serial', 'ptuuid', 'size') if d.get(k)}
     return {'copiedAt': at, 'from': short(source or {}), 'to': short(disk or {})}
+
+
+def is_own_snapshot(status, origin):
+    """On a copy, the status file was copied while the clone that made it was still
+    running. That clone did not stop halfway: this disk is its result."""
+    if not origin or status.get('state') != 'running' or status.get('kind') != 'clone':
+        return False
+    started, copied = parse_iso(status.get('startedAt') or ''), parse_iso(origin.get('copiedAt') or '')
+    return bool(started and copied and started <= copied)
 
 
 def after_clone(job, device, layout, disk=None, source=None):
@@ -809,7 +852,8 @@ def after_clone(job, device, layout, disk=None, source=None):
             try:
                 os.makedirs(os.path.dirname(marker), exist_ok=True)
                 with open(marker, 'w', encoding='utf-8') as f:
-                    json.dump(origin_record(source, {**(disk or {}), 'serial': device.get('serial')}, now_iso()), f)
+                    json.dump(origin_record(source, {**(disk or {}), 'serial': device.get('serial'),
+                                                     'ptuuid': device.get('ptuuid')}, now_iso()), f)
                 os.chmod(marker, 0o644)
             except OSError as e:
                 job.say(f'could not mark the copy: {e}')
@@ -890,7 +934,11 @@ ENC = ['enc', '-aes-256-cbc', '-pbkdf2', '-iter', '10000', '-md', 'sha256', '-pa
 OAEP = ['-pkeyopt', 'rsa_padding_mode:oaep', '-pkeyopt', 'rsa_oaep_md:sha256']
 HOME_SECRETS = ['.ssh/id_*', '.npmrc', '.netrc', '.git-credentials', '.config/gh/hosts.yml',
                 '.config/rclone/rclone.conf', '.claude/.credentials.json', '.docker/config.json',
-                '.aws/credentials']
+                '.aws/credentials',
+                # the browsers' saved passwords: without a primary password, their key
+                # file opens them for anyone who has the disk
+                '.mozilla/firefox/*/logins.json', '.mozilla/firefox/*/logins-backup.json',
+                '.mozilla/firefox/*/key4.db', '.config/chromium/*/Login Data']
 HA_SECRETS = ['secrets.yaml', '.storage/auth', '.storage/auth_provider.homeassistant',
               '.storage/core.config_entries']
 HA_PLACES = ['home/*/.homeassistant', 'home/*/*', 'home/*/*/*', 'root/.homeassistant',
@@ -1554,8 +1602,7 @@ def run_job():
         job.status['disk'] = disk
         job.save()
 
-        if is_mounted(device):
-            raise Refused(f"{device['path']} is mounted")
+        device = release_desktop_mount(device, job.say)
         if config.get('checkAutopilot'):
             why = autopilot_verdict(fetch_from(config['signalkPort']))
             if why:
@@ -1651,7 +1698,7 @@ def cmd_prepare(args):
         raise Refused('not a disk that can be prepared')
     if disk_id(device) != wanted:
         raise Refused('the disk at that device is not the one chosen')
-    if is_mounted(device):
+    if is_mounted(device) and not desktop_mounted_only(device):
         raise Refused(f'{path} is mounted; unmount it first')
     write_json(REQUEST_FILE, {'kind': 'prepare', 'id': wanted, 'path': path}, 0o600)
     start_service()
@@ -1718,7 +1765,23 @@ def cmd_recover(_args):
     records a clone that a power cut or reboot interrupted."""
     restart_stopped(print)
     status = read_json(STATUS_FILE, {})
-    if status.get('state') == 'running' and not service_active():
+    origin = read_json(ORIGIN_FILE, None)
+    if is_own_snapshot(status, origin) and not service_active():
+        # The first start of a copy: record it as the good copy it is, not as interrupted.
+        done = origin['copiedAt']
+        disk = status.get('disk') or {}
+        history = read_json(HISTORY_FILE, [])
+        entry = {'kind': 'clone', 'startedAt': status.get('startedAt'), 'endedAt': done,
+                 'result': 'ok', 'reason': 'this disk is that copy', 'disk': disk or None}
+        write_json(HISTORY_FILE, ([entry] + history)[:HISTORY_KEEP])
+        if disk.get('id'):
+            disks = read_json(DISKS_FILE, {})
+            disks.setdefault(disk['id'], {}).update(lastAttempt=done, lastResult='ok', lastOk=done)
+            write_json(DISKS_FILE, disks)
+        status.update({'state': 'idle', 'phase': 'ok', 'phaseAt': done,
+                       'detail': 'this disk is that copy', 'stopped': {}})
+        write_json(STATUS_FILE, status)
+    elif status.get('state') == 'running' and not service_active():
         ended = now_iso()
         history = read_json(HISTORY_FILE, [])
         entry = {'kind': status.get('kind'), 'startedAt': status.get('startedAt'), 'endedAt': ended,

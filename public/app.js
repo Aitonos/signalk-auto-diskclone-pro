@@ -13,6 +13,8 @@
   const $ = (id) => document.getElementById(id)
   let state = null
   let wasRunning = false
+  // The newest history entry when a copy was asked for, to tell its result once it is in.
+  let awaitingAfter = null
   let preparing = null
   const dirty = { schedule: false, options: false, telegram: false, security: false, vaultExtra: false }
   const PIN_KEY = 'auto-diskclone-pin'
@@ -218,7 +220,7 @@
       const seenAt = (state.lastSeen || {})[d.id]
       const sm = (smart.disks || {})[d.id]
       // After a swap, the computer runs from one of its own backup disks.
-      const isSystem = Boolean(sys && sys.id === d.id)
+      const isSystem = Boolean(sys && (state.systemBackupId || sys.id) === d.id)
       const where = isSystem ? '<b>this computer runs from it now</b>'
         : !connected.has(d.id)
         ? 'not connected' + (seenAt ? ', last connected ' + esc(when(seenAt)) + ' (' + esc(ago(seenAt)) + ')' : '')
@@ -259,8 +261,11 @@
       : 'none yet'
     const scheduled = config.schedule && config.schedule.enabled
     const next = nextDisk()
+    const runsFrom = runsFromBackup()
     $('nextClone').innerHTML = (scheduled ? esc(state.nextRun || 'scheduled') : 'not scheduled') +
-      (backups.length ? '<br>' + (next ? label(next) : '<span class="warning">no backup disk connected</span>') : '')
+      (backups.length ? '<br>' + (next ? label(next)
+        : runsFrom ? `<span class="warning">none: this computer runs from ${esc(runsFrom.name)}, and a copy cannot go onto the disk it runs from</span>`
+          : '<span class="warning">no backup disk connected</span>') : '')
     $('cloneNow').disabled = state.setup !== 'ok' || !backups.length
     if (running) {
       const at = STEPS.findIndex(([key]) => key === s.phase)
@@ -311,7 +316,7 @@
     $('lockedWhy').textContent = l.restoringAt
       ? 'Putting them back now. Signal K restarts, and this page comes back by itself in a minute or two.'
       : (l.problem ? `Putting them back failed: ${l.problem}. ` : '') +
-        `This computer runs from a backup copy made ${when(l.sealedAt)}. Its ${l.files} ${l.files === 1 ? 'file' : 'files'} with passwords (Tailscale, SSH keys, plugin tokens and the like) are in its vault. ` +
+        `This computer runs from a backup copy made ${when(l.sealedAt)}. Its ${l.files} ${l.files === 1 ? 'file' : 'files'} with passwords (Tailscale, SSH keys, plugin tokens, the browsers' saved passwords and the like) are in its vault. ` +
         'Type the master password, or the code on the recovery sheet, to put them back.'
   }
 
@@ -419,6 +424,53 @@
     $('excludesNote').innerHTML = notes.join('')
   }
 
+  // The backup disk this computer runs from, after a swap.
+  function runsFromBackup () {
+    const id = state.systemBackupId
+    return id ? (backupName(id) || { id, name: 'a backup disk' }) : null
+  }
+
+  // Every disk connected now, for when no backup disk is among them.
+  function connectedList () {
+    const sys = state.system
+    const rows = []
+    if (sys) {
+      const b = runsFromBackup()
+      rows.push(`<li>${label(sys, sys.model)} <span class="hint">${esc(sys.path || '')}</span> – this computer runs from it${b ? `: it is the backup disk <b>${esc(b.name)}</b>` : ''}</li>`)
+    }
+    for (const d of state.disks) {
+      const b = backupName(d.id)
+      rows.push(`<li>${label(d, d.model)} <span class="hint">${esc(d.path || '')}</span>${b ? ` – backup disk <b>${esc(b.name)}</b>` : ' – not a backup disk'}</li>`)
+    }
+    return `<ul>${rows.join('') || '<li>nothing</li>'}</ul>`
+  }
+
+  function notice (title, html) {
+    $('noticeTitle').textContent = title
+    $('noticeBody').innerHTML = html
+    if (!$('noticeDialog').open) $('noticeDialog').showModal()
+  }
+
+  // Once the copy asked for (or one that ran with the page open) has finished, say how it went.
+  function announce () {
+    const last = state.history[0]
+    if (!last || (state.status || {}).state === 'running') return false
+    const name = last.disk ? (backupName(last.disk.id) || last.disk).name || 'the backup disk' : 'the backup disk'
+    const what = last.kind === 'prepare' ? 'Preparing the new disk' : 'The copy'
+    if (last.result === 'ok') {
+      const st = (last.disk && state.diskState[last.disk.id]) || {}
+      notice(`${what} finished`,
+        `<p class="result-ok">${esc(name)} is up to date: a copy of this computer as it was ${esc(when(last.endedAt))}, made in ${esc(duration(last.startedAt, last.endedAt))}.</p>` +
+        checkLine(st))
+    } else if (last.result === 'skipped') {
+      notice(`${what} did not start`, `<p class="warning">${esc(last.reason || 'skipped')}.</p>` +
+        (/no backup disk/.test(last.reason || '') ? '<p>Connected now:</p>' + connectedList() : ''))
+    } else {
+      notice(`${what} failed`, `<p class="result-failed">${esc(last.reason || 'failed')}.</p><p class="hint">The log, under the history, says more.</p>`)
+    }
+    return true
+  }
+
   function renderHistory () {
     $('history').innerHTML = state.history.map((h) => `<tr>
       <td>${esc(when(h.startedAt))}${h.kind === 'prepare' ? '<br><span class="hint">preparing a new disk</span>' : ''}</td>
@@ -444,6 +496,10 @@
     banner('')
     const running = (state.status || {}).state === 'running'
     if (wasRunning && !running && !$('log').hidden) showLog()
+    const top = state.history[0] ? state.history[0].startedAt + state.history[0].endedAt : ''
+    if (!running && ((wasRunning && awaitingAfter === null) || (awaitingAfter !== null && top !== awaitingAfter))) {
+      if (announce()) awaitingAfter = null
+    }
     wasRunning = running
     renderSetup()
     renderBadge()
@@ -549,8 +605,22 @@
   }
 
   $('showLog').onclick = showLog
-  $('cloneNow').onclick = () => act('/clone', {},
-    'Copy this computer to the backup disk now? Signal K stops for a couple of minutes near the end and starts again by itself.')
+  $('cloneNow').onclick = async () => {
+    const next = nextDisk()
+    if (!next) {
+      const b = runsFromBackup()
+      return notice('No backup disk to copy to',
+        (b ? `<p>This computer runs from <b>${esc(b.name)}</b>, one of its backup disks, and a copy cannot go onto the disk it runs from.</p>`
+          : '<p>None of the backup disks is connected, so there is nothing to copy to.</p>') +
+        '<p>Connected now:</p>' + connectedList() +
+        `<p>Connect ${((state.config && state.config.disks) || []).filter((d) => d.id !== (b && b.id)).map((d) => `<b>${esc(d.name)}</b>${d.code ? ' ' + tag(d.code) : ''}`).join(' or ') || 'a backup disk'} and try again.</p>`)
+    }
+    const top = state.history[0] ? state.history[0].startedAt + state.history[0].endedAt : ''
+    if (await act('/clone', {},
+      `Copy this computer to ${next.name}${next.code ? ' (' + next.code + ')' : ''} now? Everything on ${next.name} is replaced by today's copy. Signal K stops for a couple of minutes near the end and starts again by itself.`)) {
+      awaitingAfter = top
+    }
+  }
   $('cancel').onclick = () => act('/cancel', {},
     'Stop the copy? If Signal K was stopped, it starts again. The backup disk is left half updated until the next copy finishes the job.')
   $('copySetup').onclick = () => navigator.clipboard && navigator.clipboard.writeText(state.setupCommand)
@@ -792,12 +862,23 @@
     const vaultExtra = $('vaultExtra').value.split('\n').map((l) => l.trim()).filter(Boolean)
     if (await act('/settings', { vaultExtra })) dirty.vaultExtra = false
   }
+  // Long passwords and recovery codes: show what is typed, on request.
+  for (const btn of document.querySelectorAll('[data-show]')) {
+    btn.onclick = () => {
+      const input = $(btn.dataset.show)
+      const hidden = input.type === 'password'
+      input.type = hidden ? 'text' : 'password'
+      btn.textContent = hidden ? 'Hide' : 'Show'
+      input.focus()
+    }
+  }
+
   $('unlock').onclick = async () => {
     const r = await vault({ do: 'unlock', password: $('unlockPw').value })
     if (!r) return
     $('unlockPw').value = ''
     $('lockedForm').hidden = true
-    $('lockedWhy').textContent = `Putting ${r.files} ${r.files === 1 ? 'file' : 'files'} back. Signal K restarts, and this page comes back by itself in a minute or two.`
+    $('lockedWhy').textContent = `Putting ${r.files} ${r.files === 1 ? 'file' : 'files'} back. Signal K restarts, and this page comes back by itself in a minute or two. Close and open the browser afterwards, so it finds its saved passwords again.`
   }
 
   // Each time the page is opened, only 1. Now is unfolded, also when coming back to it.

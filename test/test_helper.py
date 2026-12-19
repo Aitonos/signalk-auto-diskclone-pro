@@ -414,7 +414,10 @@ class OwnSnapshot(unittest.TestCase):
         running = {'state': 'running', 'kind': 'clone', 'startedAt': '2026-12-17T23:42:17+00:00'}
         self.assertFalse(helper.is_own_snapshot(running, None))
         self.assertFalse(helper.is_own_snapshot({**running, 'state': 'idle'}, self.ORIGIN))
-        self.assertFalse(helper.is_own_snapshot({**running, 'kind': 'prepare'}, self.ORIGIN))
+
+    def test_a_newly_prepared_disk_is_its_own_copy_too(self):
+        status = {'state': 'running', 'kind': 'prepare', 'startedAt': '2026-12-17T22:00:00+00:00'}
+        self.assertTrue(helper.is_own_snapshot(status, self.ORIGIN))
 
 
 class DesktopMount(unittest.TestCase):

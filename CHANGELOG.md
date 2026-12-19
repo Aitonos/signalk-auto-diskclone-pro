@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0 — 2026-12-18 — A master password for the copies' passwords
+## 1.0.0 — 2026-12-19 — A master password for the copies' passwords
 
 - A master password. Each copy locks its passwords and keys in a vault on the backup disk: the Tailscale identity, SSH keys, Home Assistant's logins and integrations, token and password files in the Signal K folder, GitHub, npm and Claude tokens, and the plugin's own Telegram bot. Plugin settings keep their place with the secrets emptied, and the plugins stay on. The copy gets new SSH host keys and a new key for Signal K's logins. The Wi-Fi stays, so the copy's page can be reached.
 - Locking needs only a public key, so copies still run at night with nobody there. Opening needs the master password or the code on a printable recovery sheet, which keeps working after the password changes.
@@ -10,6 +10,13 @@
 - When the computer runs from one of its backup disks, that disk says so, instead of "not connected".
 - In the folder chooser, a folder opens by clicking it, and what the copy needs is marked "always copied".
 - A tip on labelling backup disks.
+- The first start of a copy records it as the good copy it is. Before, the copy found the clone that made it still marked as running, and called it interrupted.
+- A backup disk the desktop mounted by itself when it was plugged in is unmounted before a copy. Before, the copy refused to run, so a scheduled copy after replugging the disk was skipped.
+- Clone now names the disk the copy goes to. With no backup disk connected, it says why, including when the computer runs from the backup disk itself, and lists the disks connected.
+- When a copy ends, the page shows how it went: done and checked, skipped and why, or failed and why.
+- Firefox's and Chromium's saved passwords go to the vault too.
+- A backup disk is still known when it moves from its USB case into the computer: by its partition table id, as the case's serial number no longer shows.
+- The master password box can show what is typed.
 
 ## 0.2.0
 

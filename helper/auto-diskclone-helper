@@ -825,7 +825,7 @@ def origin_record(source, disk, at):
 def is_own_snapshot(status, origin):
     """On a copy, the status file was copied while the clone that made it was still
     running. That clone did not stop halfway: this disk is its result."""
-    if not origin or status.get('state') != 'running' or status.get('kind') != 'clone':
+    if not origin or status.get('state') != 'running' or status.get('kind') not in ('clone', 'prepare'):
         return False
     started, copied = parse_iso(status.get('startedAt') or ''), parse_iso(origin.get('copiedAt') or '')
     return bool(started and copied and started <= copied)
@@ -836,6 +836,12 @@ def after_clone(job, device, layout, disk=None, source=None):
     its boot files point at itself, and runs fsck on its partitions. Raises when the
     copy might not start."""
     extra = {}
+    # Preparing a disk makes new partitions, which the desktop may mount by itself
+    # meanwhile; fsck must not run on a mounted file system.
+    try:
+        device = release_desktop_mount(device, job.say)
+    except Refused as e:
+        job.say(str(e))
     root = partition_for(device.get('children'), layout['root'])
     boot = partition_for(device.get('children'), layout['boot']) if layout['boot'] else None
     if not root:
@@ -1771,7 +1777,7 @@ def cmd_recover(_args):
         done = origin['copiedAt']
         disk = status.get('disk') or {}
         history = read_json(HISTORY_FILE, [])
-        entry = {'kind': 'clone', 'startedAt': status.get('startedAt'), 'endedAt': done,
+        entry = {'kind': status.get('kind'), 'startedAt': status.get('startedAt'), 'endedAt': done,
                  'result': 'ok', 'reason': 'this disk is that copy', 'disk': disk or None}
         write_json(HISTORY_FILE, ([entry] + history)[:HISTORY_KEEP])
         if disk.get('id'):

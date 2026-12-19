@@ -98,7 +98,23 @@ jobs:
           fi
           echo "Publishing under dist-tag: $(cat $GITHUB_OUTPUT | grep tag=)"
 
+      # A version already on npm (the very first one is published by hand,
+      # before the Trusted Publisher can be set) is skipped, so the tag
+      # still gets its GitHub Release.
+      - name: Skip a version already on npm
+        id: already
+        run: |
+          NAME=$(node -p "require('./package.json').name")
+          VER=$(node -p "require('./package.json').version")
+          if npm view "$NAME@$VER" version >/dev/null 2>&1; then
+            echo "$NAME@$VER is already on npm: not publishing it again"
+            echo "skip=true" >> $GITHUB_OUTPUT
+          else
+            echo "skip=false" >> $GITHUB_OUTPUT
+          fi
+
       - name: Publish to npm (Trusted Publisher + provenance)
+        if: steps.already.outputs.skip != 'true'
         run: npm publish --access public --provenance --tag "${{ steps.disttag.outputs.tag }}"
 
   # The Signal K App Store builds its Changelog tab from the GitHub

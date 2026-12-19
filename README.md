@@ -24,7 +24,7 @@ Your boat computer, cloned and ready to swap in. Auto Diskclone Pro makes a full
 
 Six sections that fold away, only **1. Now** open:
 
-1. **Now:** the disk the computer runs from, with its health and space, the backup disks, and the last and next copy. When the computer runs from a backup copy, it says so.
+1. **Now:** the disk the computer runs from, with its health and space, the backup disks, and the last and next copy. When the computer runs from a backup copy, it says so, also after the disk has moved from its USB case into the computer. **Clone now** names the disk the copy goes to; if no backup disk is connected, it says why and lists what is connected. When a copy ends, the page shows how it went.
 2. **Add a backup disk:** the other disks connected, each with its speed test, and the guide to choosing one.
 3. **When and what to copy:** the schedule, options, and folders not to copy, chosen from a list sorted by size. What the copy needs to start can't be left out.
 4. **Telegram messages.**
@@ -41,15 +41,15 @@ A copy has to start on its own when you swap it in, with nobody there to type a 
 
 When it is set, each copy, after it is made:
 
-- puts these files in a vault on the backup disk, encrypted, and takes them off the copy: the Tailscale identity, SSH keys, Home Assistant's logins and integrations, files named like a token or password in the Signal K folder (Kopia and rclone included), GitHub, npm and Claude tokens, this plugin's Telegram bot, and any file you add;
+- puts these files in a vault on the backup disk, encrypted, and takes them off the copy: the Tailscale identity, SSH keys, Home Assistant's logins and integrations, files named like a token or password in the Signal K folder (Kopia and rclone included), GitHub, npm and Claude tokens, the passwords saved in Firefox and Chromium, this plugin's Telegram bot, and any file you add;
 - empties the passwords and tokens in Signal K's plugin settings, and the plugins stay on;
 - gives the copy new SSH host keys and a new key for Signal K's logins.
 
-The Wi-Fi stays in the copy, so a swapped-in copy is on the boat's network and its page can be reached. Signal K users can log in all along: their passwords are only stored scrambled.
+The Wi-Fi stays in the copy, so a swapped-in copy is on the boat's network and its page can be reached. Signal K users can log in all along: their passwords are only stored scrambled. The browsers' open sessions (their cookies) stay in the copy: on that computer, log out of the sites that matter, or add their files to the vault.
 
 The copy is locked with a public key, so copies run at night without the password. Opening the vault needs the master password, or the code on the recovery sheet you get when you set it. The sheet keeps working after you change the password. Keep it at home, never with the disks.
 
-When the computer starts from a locked copy, Signal K raises a warning (`notifications.backupCopyLocked`) and the page asks for the master password. Type it, and in a minute or two everything is back and Signal K, Docker and Tailscale have restarted.
+When the computer starts from a locked copy, Signal K raises a warning (`notifications.backupCopyLocked`) and the page asks for the master password. Type it, and in a minute or two everything is back and Signal K, Docker and Tailscale have restarted. Close and open the browser afterwards, so it finds its saved passwords again.
 
 ![A copy with its passwords locked, asking for the master password](docs/screenshots/5_locked_copy.jpg)
 
@@ -57,7 +57,7 @@ Copies made before the master password was set held the passwords in the clear. 
 
 ## How a copy works
 
-1. It checks that a backup disk is connected and that the autopilot is not steering.
+1. It checks that a backup disk is connected and that the autopilot is not steering. If the desktop mounted the backup disk by itself when it was plugged in, it is unmounted first; a disk mounted any other way is left alone, and the copy waits for another day.
 2. It copies everything while Signal K keeps working.
 3. It stops Signal K for a couple of minutes, and your Docker apps if you choose so, and copies what changed in the meantime, so nothing is copied halfway through being written.
 4. It starts everything again, checks the copy, locks its passwords if there is a master password, and wipes its free space where the disk allows it.
@@ -99,6 +99,8 @@ Settings live in `/etc/auto-diskclone/`, and history and logs in `/var/lib/auto-
 ## Try a backup disk
 
 Now and then, shut down, take out or disconnect the system disk, and start from the backup disk. A Raspberry Pi whose boot order lists USB after the system disk starts from the backup disk by itself; `sudo rpi-eeprom-config` shows it (`BOOT_ORDER=0xf461` means SD card, then NVMe, then USB). If you use a master password, unlock the copy from its page while you are at it. A copy you have never started is only a hope.
+
+Back on the system disk after the test, expect two things. Logins made while the copy ran, such as Home Assistant in a browser, are not known to the system disk: log in again. And services that renew their own login with a cloud, such as Tuya in Home Assistant, may ask to be signed in again, because the copy renewed it last.
 
 ## License
 

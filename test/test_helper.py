@@ -120,6 +120,33 @@ class Settings(unittest.TestCase):
                 helper.check_dev(bad)
 
 
+class Schedule(unittest.TestCase):
+    S = {'enabled': True, 'days': ['Tue', 'Thu', 'Sun'], 'time': '04:30'}
+
+    def at(self, text):
+        from datetime import datetime
+        return datetime.strptime(text, '%Y-%m-%d %H:%M')
+
+    def test_a_copy_at_its_time_goes_ahead(self):
+        self.assertTrue(helper.scheduled_now(self.S, self.at('2026-12-27 04:30')))  # Sunday
+        self.assertTrue(helper.scheduled_now(self.S, self.at('2026-12-29 05:20')))  # Tuesday, late
+
+    def test_a_copy_started_when_the_schedule_is_saved_is_skipped(self):
+        # 26 December 2026, a Saturday: the timer fired when the schedule was saved
+        self.assertFalse(helper.scheduled_now(self.S, self.at('2026-12-26 00:05')))
+        self.assertFalse(helper.scheduled_now(self.S, self.at('2026-12-27 05:31')))
+        self.assertFalse(helper.scheduled_now(self.S, self.at('2026-12-27 04:29')))
+
+    def test_the_hour_after_a_time_late_in_the_day_runs_past_midnight(self):
+        s = {'enabled': True, 'days': ['Sat'], 'time': '23:30'}
+        self.assertTrue(helper.scheduled_now(s, self.at('2026-12-27 00:10')))
+        self.assertFalse(helper.scheduled_now(s, self.at('2026-12-28 00:10')))
+
+    def test_no_schedule_means_no_timer_copy(self):
+        self.assertFalse(helper.scheduled_now(dict(self.S, enabled=False), self.at('2026-12-27 04:30')))
+        self.assertFalse(helper.scheduled_now(None, self.at('2026-12-27 04:30')))
+
+
 class Autopilot(unittest.TestCase):
     def fetcher(self, answers):
         def fetch(path):

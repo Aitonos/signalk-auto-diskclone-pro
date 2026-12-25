@@ -23,10 +23,10 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # Raised whenever the plugin needs a newer helper; the page then asks to run install.sh again.
-HELPER_VERSION = 8
+HELPER_VERSION = 9
 
 CONFIG_DIR = '/etc/auto-diskclone'
 CONFIG_FILE = os.path.join(CONFIG_DIR, 'config.json')
@@ -244,6 +244,26 @@ def check_settings(data, needed=None):
 
 def on_calendar(schedule):
     return f"{','.join(schedule['days'])} *-*-* {schedule['time']}:00"
+
+# How late a scheduled copy may start and still count as on time: a computer
+# that was busy or just started gets the hour.
+SCHEDULE_WINDOW = timedelta(minutes=60)
+
+
+def scheduled_now(schedule, now):
+    """Whether `now` (local time) is within the hour after one of the schedule's
+    times. systemd starts the timer's copy at once when the schedule is changed and
+    the new one has a time between the last copy and now, or when the timer comes
+    back after a reload; a copy started by the timer outside its time is skipped."""
+    if not schedule or not schedule.get('enabled'):
+        return False
+    hour, minute = (int(n) for n in schedule['time'].split(':'))
+    for back in (0, 1):
+        day = (now - timedelta(days=back)).date()
+        slot = datetime(day.year, day.month, day.day, hour, minute)
+        if DAYS[slot.weekday()] in schedule['days'] and slot <= now <= slot + SCHEDULE_WINDOW:
+            return True
+    return False
 
 
 def choose_disk(configured, connected_ids, disk_state):
@@ -1572,6 +1592,9 @@ def run_job():
         os.remove(REQUEST_FILE)
     except OSError:
         pass
+    if not request and not scheduled_now(load_config().get('schedule'), datetime.now()):
+        print('started by the timer outside the schedule: skipped')
+        return 0
     kind = 'prepare' if request.get('kind') == 'prepare' else 'clone'
     job = Job(kind)
     disk = None

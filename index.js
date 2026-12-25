@@ -12,7 +12,7 @@ const { execFile } = require('child_process')
 
 const ID = 'signalk-auto-diskclone-pro'
 const HELPER = '/usr/local/sbin/auto-diskclone-helper'
-const HELPER_VERSION = 8
+const HELPER_VERSION = 9
 const CONFIG_FILE = '/etc/auto-diskclone/config.json'
 const STATE_DIR = '/var/lib/auto-diskclone'
 const NOTIFICATION = 'notifications.diskClone'

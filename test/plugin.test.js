@@ -103,7 +103,7 @@ const setup = (options) => {
       return { code: 0, stdout: JSON.stringify(shown), stderr: '' }
     }
     if (file === 'systemctl') return { code: 0, stdout: 'Sun 2026-12-27 04:30:00 CET\n', stderr: '' }
-    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '8\n', stderr: '' }
+    if (file === 'sudo' && args[2] === 'version') return { code: 0, stdout: '9\n', stderr: '' }
     if (file === 'sudo' && args[2] === 'set' && args[3].includes('"time":"4:30"')) return { code: 3, stdout: '', stderr: 'schedule.time must be HH:MM' }
     return { code: 0, stdout: '', stderr: '' }
   }

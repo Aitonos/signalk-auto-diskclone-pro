@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Saving a new schedule no longer starts a copy at once. systemd started the timer's copy when the new schedule had a time between the last copy and now, which stopped Signal K for several minutes. A copy started by the timer now goes ahead only in the hour after one of the scheduled times. The helper is now version 9: run `helper/install.sh` again when the page asks.
+
 ## 1.0.0 — 2026-12-19 — A master password for the copies' passwords
 
 - A master password. Each copy locks its passwords and keys in a vault on the backup disk: the Tailscale identity, SSH keys, Home Assistant's logins and integrations, token and password files in the Signal K folder, GitHub, npm and Claude tokens, and the plugin's own Telegram bot. Plugin settings keep their place with the secrets emptied, and the plugins stay on. The copy gets new SSH host keys and a new key for Signal K's logins. The Wi-Fi stays, so the copy's page can be reached.
